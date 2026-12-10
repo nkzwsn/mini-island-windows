@@ -9,7 +9,7 @@ try { if ((Get-Item $logFile -ErrorAction Stop).Length -gt 512KB) { Remove-Item 
 function Log($msg) { try { Add-Content -Path $logFile -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $msg) } catch {} }
 
 # Versi ini dibandingkan dengan file VERSION di GitHub untuk cek update
-$APP_VERSION = '1.4.4'
+$APP_VERSION = '1.4.5'
 $REPO_URL = 'https://github.com/nkzwsn/mini-island-windows'
 
 # Pengaturan yang diingat antar-restart (diatur lewat menu klik kanan)
@@ -2607,7 +2607,7 @@ public static class IslandBackdrop {
 
     const int F = 4;                 // faktor pengecilan
     const double MARGIN = 24;        // DIP ekstra kiri/kanan/bawah, untuk island yang sedang membesar
-    const double TARGET_LUMA = 100;  // terang latar maksimum di bawah teks putih (0-255): kontras ~5:1
+    const double TARGET_LUMA = 122;  // terang latar maksimum di bawah teks putih (0-255): kontras ~4:1
     static FrameworkElement island;
     static IntPtr hwnd;
     static DispatcherTimer timer;
@@ -2738,7 +2738,7 @@ public static class IslandBackdrop {
         for (int i = 0; i < n; i++) { float l = 0.2126f * r[i] + 0.7152f * g[i] + 0.0722f * b[i]; if (l > maxL) maxL = l; }
         double tl = 0.2126 * tc.R + 0.7152 * tc.G + 0.0722 * tc.B;
         double want = maxL > TARGET_LUMA ? (maxL - TARGET_LUMA) / Math.Max(1, maxL - tl) : 0;
-        want = Math.Max(0.32, Math.Min(0.9, want));
+        want = Math.Max(0.16, Math.Min(0.85, want));
         // Perubahan halus antar-foto (tidak berkedip saat berpindah jendela); latar jadi terang = cepat menggelap
         alpha += (want - alpha) * (want > alpha ? 0.7 : 0.35);
         tintR += (tc.R - tintR) * 0.5; tintG += (tc.G - tintG) * 0.5; tintB += (tc.B - tintB) * 0.5;
@@ -6762,6 +6762,9 @@ function Remove-IslandItem($id) {
 # Tampil sekali setelah island diperbarui (pop-up, lalu tetap di daftar notifikasi sampai dihapus), dan lewat
 # menu "Yang baru di versi ini". Terbaru dulu; tiap versi berisi poin singkat dalam dua bahasa.
 $CHANGELOG = @(
+    @{ V = '1.4.5'
+        Id = @('Tema liquid glass island dibuat lebih bening')
+        En = @('The liquid glass island theme is clearer') }
     @{ V = '1.4.4'
         Id = @('Tema island baru: Liquid glass (roda gigi > Tema island). Latar di belakang island tembus ter-blur, dan tint-nya otomatis menggelap di atas latar terang supaya teks tetap terbaca')
         En = @('New island theme: Liquid glass (gear > Island theme). What is behind the island shows through blurred, and the tint darkens by itself over bright backgrounds so text stays readable') }
