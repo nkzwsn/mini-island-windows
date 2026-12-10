@@ -9,7 +9,7 @@ try { if ((Get-Item $logFile -ErrorAction Stop).Length -gt 512KB) { Remove-Item 
 function Log($msg) { try { Add-Content -Path $logFile -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $msg) } catch {} }
 
 # Versi ini dibandingkan dengan file VERSION di GitHub untuk cek update
-$APP_VERSION = '1.3.13'
+$APP_VERSION = '1.4.0'
 $REPO_URL = 'https://github.com/nkzwsn/mini-island-windows'
 
 # Pengaturan yang diingat antar-restart (diatur lewat menu klik kanan)
@@ -30,6 +30,9 @@ $script:settings = [PSCustomObject]@{
     VolumeOsd = $true; Charging = $true; MicCam = $true; Headset = $true; Glow = $true; CheckUpdates = $true; SkipVersion = ''; NotifiedVersion = ''
     AppVolume = $true; EqStyle = 'bars'; PopupFade = $true; LastVersion = ''; Eco = 'auto'; HideInCapture = $true
     AutoMonitor = 'off'
+    # EqReact: ikon musik mengikuti irama lagu. ShowShots / ShowCopies: pil screenshot / teks & file yang disalin.
+    # CapsLock: pil saat Caps Lock dinyalakan/dimatikan.
+    EqReact = $true; ShowShots = $true; ShowCopies = $true; CapsLock = $true
 }
 # Belum ada settings.json = pemasangan baru (tidak perlu catatan perubahan)
 $script:hadSettings = Test-Path $settingsFile
@@ -793,9 +796,11 @@ public static class SysVolume {
     // sudah lebih dulu dibungkus kelas lain.
     static readonly Type enumType = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
     // Perangkat default diambil ulang tiap kali, jadi tetap benar kalau output pindah (mis. ke headset)
-    internal static IMMDevice Device() {
+    internal static IMMDevice Device() { return Device(0, 1); }
+    // flow 0 = output, 1 = input; role 0 = umum, 1 = multimedia, 2 = komunikasi
+    internal static IMMDevice Device(int flow, int role) {
         var en = (IMMDeviceEnumerator)Activator.CreateInstance(enumType); IMMDevice dev;
-        Marshal.ThrowExceptionForHR(en.GetDefaultAudioEndpoint(0, 1, out dev));
+        Marshal.ThrowExceptionForHR(en.GetDefaultAudioEndpoint(flow, role, out dev));
         return dev;
     }
     internal static IAudioEndpointVolume Vol(IMMDevice dev) {
@@ -808,6 +813,60 @@ public static class SysVolume {
     public static void Set(float v) { var g = Own; Marshal.ThrowExceptionForHR(Vol().SetMasterVolumeLevelScalar(Math.Max(0f, Math.Min(1f, v)), ref g)); }
     public static bool GetMute() { bool m; Marshal.ThrowExceptionForHR(Vol().GetMute(out m)); return m; }
     public static void SetMute(bool m) { var g = Own; Marshal.ThrowExceptionForHR(Vol().SetMute(m, ref g)); }
+}
+[Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown), ComImport]
+interface IPeakMeter { [PreserveSig] int GetPeakValue(out float peak); }
+// Level suara keluaran PC saat ini (puncak 0-1; -1 = tidak terbaca), untuk ikon musik yang mengikuti irama.
+// Meter perangkat output dipakai ulang dan diambil lagi tiap 3 detik (ikut kalau output pindah ke headset).
+public static class OutputLevel {
+    static IPeakMeter meter;
+    static DateTime got = DateTime.MinValue;
+    public static float Peak() {
+        try {
+            if (meter == null || (DateTime.UtcNow - got).TotalSeconds > 3) {
+                var old = meter; meter = null;
+                got = DateTime.UtcNow;
+                if (old != null) Marshal.ReleaseComObject(old);
+                var dev = SysVolume.Device();
+                try {
+                    var iid = typeof(IPeakMeter).GUID; object o;
+                    Marshal.ThrowExceptionForHR(dev.Activate(ref iid, 23, IntPtr.Zero, out o));
+                    meter = (IPeakMeter)o;
+                } finally { Marshal.ReleaseComObject(dev); }
+            }
+            float p;
+            return meter.GetPeakValue(out p) == 0 ? Math.Max(0f, Math.Min(1f, p)) : -1f;
+        } catch { meter = null; return -1f; }
+    }
+}
+// Bisu mikrofon untuk perangkat input default (umum & komunikasi; aplikasi call seperti Discord/Zoom/Meet biasanya
+// memakai yang komunikasi). Dipakai saat titik mikrofon diklik.
+public static class MicMute {
+    static System.Collections.Generic.List<IAudioEndpointVolume> Vols() {
+        var list = new System.Collections.Generic.List<IAudioEndpointVolume>();
+        var seen = new System.Collections.Generic.HashSet<string>();
+        foreach (int role in new[] { 0, 2 }) {
+            IMMDevice dev = null;
+            try {
+                dev = SysVolume.Device(1, role);
+                string id; dev.GetId(out id);
+                if (id != null && seen.Add(id)) list.Add(SysVolume.Vol(dev));
+            } catch { } finally { if (dev != null) Marshal.ReleaseComObject(dev); }
+        }
+        return list;
+    }
+    // true/false, atau null kalau tidak ada mikrofon
+    public static object Get() {
+        var vs = Vols();
+        try { foreach (var v in vs) { bool m; if (v.GetMute(out m) == 0) return m; } return null; }
+        finally { foreach (var v in vs) Marshal.ReleaseComObject(v); }
+    }
+    public static bool Set(bool mute) {
+        var vs = Vols(); bool ok = false; var g = SysVolume.Own;
+        try { foreach (var v in vs) { if (v.SetMute(mute, ref g) == 0) ok = true; } }
+        finally { foreach (var v in vs) Marshal.ReleaseComObject(v); }
+        return ok;
+    }
 }
 // Callback Core Audio datang dari thread audio; event Changed dijalankan di thread UI island
 public class VolumeWatcher : IAudioEndpointVolumeCallback {
@@ -1052,6 +1111,40 @@ public class HWheelHook : NativeWindow {
         }
         base.WndProc(ref m);
     }
+}
+// Clipboard berubah (WM_CLIPBOARDUPDATE): untuk pil screenshot / teks yang disalin
+public class ClipWatcher : NativeWindow {
+    [DllImport("user32.dll")] static extern bool AddClipboardFormatListener(IntPtr h);
+    [DllImport("user32.dll")] static extern bool RemoveClipboardFormatListener(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetClipboardOwner();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterClipboardFormat(string name);
+    [DllImport("user32.dll")] static extern bool IsClipboardFormatAvailable(uint f);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    public event EventHandler Changed;
+    // Format yang dipakai pengelola kata sandi (dan aplikasi lain) untuk minta isinya tidak dipantau
+    static readonly uint[] privateFormats = {
+        RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing"),
+        RegisterClipboardFormat("CanIncludeInClipboardHistory"),
+        RegisterClipboardFormat("Clipboard Viewer Ignore") };
+    public ClipWatcher() { CreateHandle(new CreateParams()); AddClipboardFormatListener(Handle); }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x031D) { var h = Changed; if (h != null) h(this, EventArgs.Empty); }
+        base.WndProc(ref m);
+    }
+    public static bool Private() {
+        foreach (var f in privateFormats) if (f != 0 && IsClipboardFormatAvailable(f)) return true;
+        return false;
+    }
+    // Nama proses yang terakhir mengisi clipboard ("" kalau tidak diketahui)
+    public static string OwnerProcess() {
+        try {
+            IntPtr h = GetClipboardOwner();
+            if (h == IntPtr.Zero) return "";
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            using (var p = Process.GetProcessById((int)pid)) return p.ProcessName;
+        } catch { return ""; }
+    }
+    public void Stop() { try { RemoveClipboardFormatListener(Handle); } catch { } DestroyHandle(); }
 }
 public class FlashWatcher : NativeWindow {
     [DllImport("user32.dll")] static extern int RegisterWindowMessage(string msg);
@@ -2270,6 +2363,11 @@ function New-Equalizer($color, $playing, $fps = $AMBIENT_FPS) {
     if ($script:eqHosts.Count -gt 12) { $script:eqHosts.RemoveAt(0) }
     $b
 }
+# Opsi "mengikuti irama" diubah: semua ikon yang sedang dipakai dibuat ulang
+function Rebuild-Eq {
+    [IslandEq]::React = [bool]$script:settings.EqReact
+    foreach ($b in $script:eqHosts) { $b.Child = [IslandEq]::Build($b.Tag.Style, $b.Tag.Color, $b.Tag.Playing, $b.Tag.Fps) }
+}
 # Gaya dipilih di menu: semua ikon yang sedang dipakai (juga kartu musik yang disimpan) langsung berganti
 function Set-EqStyle($style) {
     $script:settings.EqStyle = $style
@@ -2436,6 +2534,8 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
+using System.Windows.Threading;
+using System.Runtime.InteropServices;
 public static class AnimBook {
     class Entry { public DependencyObject Owner; public IAnimatable Target; public DependencyProperty Prop; public AnimationTimeline Anim; }
     static readonly List<Entry> live = new List<Entry>();
@@ -2471,15 +2571,93 @@ public static class AnimBook {
 
 // Ikon musik di samping cover (mini island & kartu musik), beberapa gaya. Semua seukuran ikon asli
 // (+-15x12); animasinya dicatat AnimBook (dihentikan saat elemennya dibuang, jalan lagi saat dipasang).
+// Caps Lock nyala/mati: bit toggle tombolnya dicek 10 x per detik (tanpa hook keyboard). Event hanya saat berubah,
+// status awal tidak diumumkan.
+public static class KeyLocks {
+    [DllImport("user32.dll")] static extern short GetKeyState(int vk);
+    public static event EventHandler CapsChanged;
+    public static bool Caps;
+    static DispatcherTimer timer;
+    public static void Start() {
+        Caps = (GetKeyState(0x14) & 1) != 0;
+        if (timer == null) {
+            timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(100) };
+            timer.Tick += Tick;
+        }
+        timer.Start();
+    }
+    public static void Stop() { if (timer != null) timer.Stop(); }
+    static void Tick(object sender, EventArgs e) {
+        bool now = (GetKeyState(0x14) & 1) != 0;
+        if (now == Caps) return;
+        Caps = now;
+        var h = CapsChanged;
+        if (h != null) h(null, EventArgs.Empty);
+    }
+}
 public static class IslandEq {
     public static readonly string[] Styles = { "bars", "wave", "spectrum", "dots", "disc" };
+    // Ikon mengikuti irama: LevelSource memberi level suara keluaran (0-1; -1 = tidak terbaca)
+    public static Func<float> LevelSource;
+    public static bool React = true;
     public static FrameworkElement Build(string style, Color color, bool playing, int fps) {
+        FrameworkElement el;
         switch (style) {
-            case "wave": return Wave(color, playing, fps);
-            case "spectrum": return Spectrum(color, playing, fps);
-            case "dots": return Dots(color, playing, fps);
-            case "disc": return Disc(color, playing, fps);
-            default: return Bars(color, playing, fps);
+            case "wave": el = Wave(color, playing, fps); break;
+            case "spectrum": el = Spectrum(color, playing, fps); break;
+            case "dots": el = Dots(color, playing, fps); break;
+            case "disc": el = Disc(color, playing, fps); break;
+            default: el = Bars(color, playing, fps); break;
+        }
+        if (!playing || !React || LevelSource == null) return el;
+        return Reactive(el, style);
+    }
+    // Ikon dibungkus skala yang mengikuti level suara: pola geraknya tetap, tingginya naik-turun bersama musik
+    // (senyap = kecil, bagian keras = penuh; piringan hitam berdenyut). Satu timer (30 x per detik) untuk semua
+    // ikon yang sedang tampil; berhenti sendiri kalau tidak ada yang tampil. Level dinormalkan terhadap puncak
+    // beberapa detik terakhir, jadi volume rendah pun tetap terlihat bergerak.
+    class Reactor { public ScaleTransform S; public double Min, Max; public bool Both; }
+    static readonly List<Reactor> reactors = new List<Reactor>();
+    static DispatcherTimer reactTimer;
+    static double env = 0.05, level = 0.6;
+    static FrameworkElement Reactive(FrameworkElement el, string style) {
+        bool disc = style == "disc", dots = style == "dots";
+        var st = new ScaleTransform(1, 1);
+        var g = new Grid { VerticalAlignment = VerticalAlignment.Center, RenderTransform = st,
+            RenderTransformOrigin = new Point(0.5, (disc || dots) ? 0.5 : 1.0) };
+        g.Children.Add(el);
+        var r = new Reactor { S = st, Both = disc, Min = disc ? 0.9 : dots ? 0.35 : 0.3, Max = disc ? 1.06 : 1.0 };
+        g.Loaded += (o, e) => { if (!reactors.Contains(r)) reactors.Add(r); StartReact(); };
+        g.Unloaded += (o, e) => { reactors.Remove(r); };
+        return g;
+    }
+    static void StartReact() {
+        if (reactTimer == null) {
+            reactTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(33) };
+            reactTimer.Tick += ReactTick;
+        }
+        if (!reactTimer.IsEnabled) reactTimer.Start();
+    }
+    static void ReactTick(object sender, EventArgs e) {
+        if (reactors.Count == 0 || LevelSource == null || !React) { reactTimer.Stop(); ApplyLevel(1.0); return; }
+        float p;
+        try { p = LevelSource(); } catch { p = -1f; }
+        double target;
+        if (p < 0) target = 1.0;
+        else {
+            env = Math.Max(p, Math.Max(0.05, env * 0.985));
+            target = Math.Min(1.0, p / env);
+        }
+        // Naik cepat (hentakan), turun sedikit lebih pelan; kurva memperbesar beda bagian pelan & keras
+        level += (target - level) * (target > level ? 0.6 : 0.35);
+        ApplyLevel(Math.Pow(level, 1.6));
+    }
+    static void ApplyLevel(double lv) {
+        foreach (var r in reactors) {
+            double v = r.Min + (r.Max - r.Min) * lv;
+            if (Math.Abs(r.S.ScaleY - v) < 0.005) continue;
+            r.S.ScaleY = v;
+            if (r.Both) r.S.ScaleX = v;
         }
     }
     // Gaya untuk lagu ini (pilihan "acak tiap lagu"): sama setiap kali lagu yang sama diputar
@@ -2590,6 +2768,9 @@ public static class IslandEq {
 }
 '@
 function Track-Anim($owner, $target, $prop, $anim = $null) { [AnimBook]::Track($owner, $target, $prop, $anim) }
+# Ikon musik mengikuti irama: level suara dibaca langsung dari C# (tanpa PowerShell di setiap tick)
+try { [IslandEq]::LevelSource = [Delegate]::CreateDelegate([Func[float]], [OutputLevel].GetMethod('Peak')) } catch { Log "eq level: $_" }
+[IslandEq]::React = [bool]$script:settings.EqReact
 function Prune-Anims { [AnimBook]::Prune() }
 function Resume-Anims { [AnimBook]::Resume() }
 
@@ -5757,11 +5938,216 @@ function Check-Sensors {
     }
     Set-Dot $micDot ($mic.Count -gt 0)
     Set-Dot $camDot ($cam.Count -gt 0)
+    # Mikrofon dipakai: titiknya bisa diklik untuk membisukan / menyalakan lagi (merah = dibisukan)
+    $micOn = $mic.Count -gt 0
+    if ($micOn -ne [bool]$script:micClickable) {
+        $script:micClickable = $micOn
+        $sensorDots.Background = $(if ($micOn) { Brush '#01000000' } else { $null })
+        $sensorDots.Cursor = $(if ($micOn) { [System.Windows.Input.Cursors]::Hand } else { $null })
+        if (-not $micOn) { $script:micMuted = $null; $micDot.Fill = Brush '#FF9F0A' }
+    }
+    if ($micOn) { Update-MicMuted }
     $tip = @()
     if ($mic.Count) { $tip += (T 'Mikrofon dipakai: ' 'Microphone in use: ') + ($mic -join ', ') }
     if ($cam.Count) { $tip += (T 'Kamera dipakai: ' 'Camera in use: ') + ($cam -join ', ') }
     $text = $tip -join "`n"
     if ($text -ne $script:sensorTip) { $script:sensorTip = $text; $sensorDots.ToolTip = $(if ($text) { $text } else { $null }) }
+}
+
+# Dipisah supaya mudah diganti saat diuji (status mikrofon asli tidak boleh diubah oleh uji)
+function Get-MicMuted { [MicMute]::Get() }
+function Set-MicMuted($mute) { [MicMute]::Set([bool]$mute) }
+function Update-MicMuted {
+    $m = Get-MicMuted
+    $muted = $null -ne $m -and [bool]$m
+    if ($muted -eq $script:micMuted) { return }
+    $script:micMuted = $muted
+    $micDot.Fill = Brush $(if ($muted) { '#FF453A' } else { '#FF9F0A' })
+    $tip = if ($muted) { T 'Mikrofon dibisukan - klik untuk menyalakan' 'Microphone muted - click to unmute' } else { T 'Klik untuk membisukan mikrofon' 'Click to mute the microphone' }
+    $sensorDots.ToolTip = $(if ($script:sensorTip) { $script:sensorTip + "`n" + $tip } else { $tip })
+}
+function Toggle-MicMute {
+    $m = Get-MicMuted
+    if ($null -eq $m) { return }
+    $want = -not [bool]$m
+    if (-not (Set-MicMuted $want)) { Log 'mic mute: gagal'; return }
+    $script:micMuted = $null
+    Update-MicMuted
+    if (-not (Can-ShowActivity)) { return }
+    $g = New-Columns 'Auto', '*'
+    $g.Margin = '13,0,14,0'
+    $color = if ($want) { Rgb 255 69 58 } else { Rgb 255 159 10 }
+    Add-Cell $g (New-Glyph ([string][char]0xE720) 13 $color) 0
+    $l = New-Label $(if ($want) { T 'Mikrofon dibisukan' 'Microphone muted' } else { T 'Mikrofon aktif lagi' 'Microphone on' }) 12 '#FFFFFF' 'SemiBold'
+    $l.Margin = '10,0,0,0'
+    Add-Cell $g $l 1
+    Show-Activity 'mic' $g 220 34 $color 1500
+}
+
+# ---------- Caps Lock ----------
+function Show-CapsPill($on) {
+    if (-not $script:settings.CapsLock -or -not (Can-ShowActivity)) { return }
+    $g = New-Columns 'Auto', '*'
+    $g.Margin = '11,0,14,0'
+    $box = New-Object System.Windows.Controls.Border
+    $box.Width = 18; $box.Height = 18; $box.CornerRadius = New-Object System.Windows.CornerRadius(5); $box.VerticalAlignment = 'Center'
+    $box.Background = Brush $(if ($on) { '#F2FFFFFF' } else { '#33FFFFFF' })
+    $a = New-Label 'A' 11 $(if ($on) { '#FF1C1C1E' } else { '#F2FFFFFF' }) 'Bold'
+    $a.HorizontalAlignment = 'Center'
+    $box.Child = $a
+    Add-Cell $g $box 0
+    $l = New-Label $(if ($on) { T 'Caps Lock nyala' 'Caps Lock on' } else { T 'Caps Lock mati' 'Caps Lock off' }) 12 '#FFFFFF' 'SemiBold'
+    $l.Margin = '10,0,0,0'
+    Add-Cell $g $l 1
+    Show-Activity 'caps' $g 196 34 (Rgb 110 110 118) 1300
+}
+
+# ---------- Screenshot & teks yang disalin ----------
+# Clipboard berubah: screenshot / gambar (thumbnail + Buka / Simpan), teks (cuplikannya) atau file. Tidak tampil
+# saat island sedang dipakai atau ada aplikasi fullscreen, dan isi yang ditandai pribadi (pengelola kata sandi)
+# dilewati. Teks yang mirip kata sandi/token tidak ditampilkan isinya.
+$GLYPH_COPY = [string][char]0xE8C8; $GLYPH_OPEN = [string][char]0xE8A7; $GLYPH_SAVE = [string][char]0xE74E
+$script:clipLast = $null; $script:clipLastAt = [DateTime]::MinValue; $script:clipTries = 0
+$clipTimer = New-Object System.Windows.Threading.DispatcherTimer
+$clipTimer.Interval = Ms 250
+$clipTimer.Add_Tick({ $clipTimer.Stop(); try { Show-ClipActivity } catch { Log "clipboard: $_" } })
+function On-ClipboardChange {
+    if (-not ($script:settings.ShowShots -or $script:settings.ShowCopies)) { return }
+    # Aplikasi sering mengisi clipboard beberapa kali berturut-turut: ditunggu sampai tenang
+    $script:clipTries = 0
+    $clipTimer.Stop(); $clipTimer.Start()
+}
+function Show-ClipActivity {
+    if (-not (Can-ShowActivity) -or [ClipWatcher]::Private()) { return }
+    $cb = [System.Windows.Clipboard]
+    try { $img = $cb::ContainsImage(); $files = $cb::ContainsFileDropList(); $text = $cb::ContainsText() }
+    catch {
+        # Clipboard sedang dipegang aplikasi lain: dicoba lagi sebentar lagi (dua kali saja)
+        if (++$script:clipTries -le 2) { $clipTimer.Start() }
+        return
+    }
+    # Salinan dari Office/browser sering membawa gambar sekaligus teks: dianggap teks
+    if ($img -and -not $text -and -not $files) { if ($script:settings.ShowShots) { Show-ShotPill }; return }
+    if (-not $script:settings.ShowCopies) { return }
+    if ($files) {
+        $list = $cb::GetFileDropList()
+        if ($list.Count -eq 0) { return }
+        $sub = if ($list.Count -eq 1) { [IslandText]::Safe([IO.Path]::GetFileName($list[0]), 60) } else { T "$($list.Count) file" "$($list.Count) files" }
+        Show-CopyPill $sub ('files|' + ($list -join '|'))
+        return
+    }
+    if (-not $text) { return }
+    $t = $cb::GetText()
+    if ($t.Length -gt 20000) { $t = $t.Substring(0, 20000) }
+    $one = ($t -replace '\s+', ' ').Trim()
+    if (-not $one) { return }
+    $secret = $one -notmatch ' ' -and $one -notmatch '^(https?://|www\.)' -and $one.Length -ge 8 -and $one.Length -le 128 -and $one -match '\d' -and $one -match '[A-Za-z]'
+    $sub = if ($secret) { T 'teks (isinya disembunyikan)' 'text (hidden)' } elseif ($one.Length -gt 56) { [IslandText]::Safe($one, 56) + '...' } else { [IslandText]::Safe($one, 60) }
+    Show-CopyPill $sub ('text|' + $one)
+}
+function Show-CopyPill($sub, $key) {
+    # Isi yang sama disalin lagi dalam 3 detik (mis. Ctrl+C dua kali): tidak diulang
+    if ($key -eq $script:clipLast -and ((Get-Date) - $script:clipLastAt).TotalSeconds -lt 3) { return }
+    $script:clipLast = $key; $script:clipLastAt = Get-Date
+    $g = New-Columns 'Auto', 'Auto', '*'
+    $g.Margin = '12,0,14,0'
+    Add-Cell $g (New-Glyph $GLYPH_COPY 12 '#F2FFFFFF') 0
+    $l = New-Label (T 'Disalin' 'Copied') 12 '#FFFFFF' 'SemiBold'; $l.Margin = '9,0,8,0'
+    Add-Cell $g $l 1
+    Add-Cell $g (New-Label $sub 11.5 '#A1A1A6') 2
+    Show-Activity 'copy' $g 280 34 (Rgb 110 110 118) 1600
+}
+# Thumbnail kecil dari gambar di clipboard (PNG kalau ada: didekode langsung ke ukuran kecil)
+function Get-ClipThumb {
+    $png = $null
+    try { if ([System.Windows.Clipboard]::ContainsData('PNG')) { $png = [System.Windows.Clipboard]::GetData('PNG') } } catch {}
+    if ($png -is [System.IO.Stream]) {
+        try {
+            $bi = New-Object System.Windows.Media.Imaging.BitmapImage
+            $bi.BeginInit(); $bi.CacheOption = 'OnLoad'; $bi.DecodePixelHeight = 96; $bi.StreamSource = $png; $bi.EndInit(); $bi.Freeze()
+            return $bi
+        } catch {} finally { $png.Dispose() }
+    }
+    $img = [System.Windows.Clipboard]::GetImage()
+    if (-not $img) { return $null }
+    $k = 96.0 / [Math]::Max(1, $img.PixelHeight)
+    $tb = New-Object System.Windows.Media.Imaging.TransformedBitmap($img, (New-Object System.Windows.Media.ScaleTransform($k, $k)))
+    # Disalin ke bitmap kecil sendiri supaya gambar aslinya (bisa puluhan MB) tidak ikut tertahan
+    $wb = New-Object System.Windows.Media.Imaging.WriteableBitmap($tb)
+    $wb.Freeze()
+    $wb
+}
+function Show-ShotPill {
+    $thumb = Get-ClipThumb
+    if (-not $thumb) { return }
+    $key = 'img|' + $thumb.PixelWidth + 'x' + $thumb.PixelHeight + '|' + [ClipWatcher]::OwnerProcess()
+    if ($key -eq $script:clipLast -and ((Get-Date) - $script:clipLastAt).TotalSeconds -lt 2) { return }
+    $script:clipLast = $key; $script:clipLastAt = Get-Date
+    $owner = [ClipWatcher]::OwnerProcess()
+    $title = if ($owner -match '^(ScreenClippingHost|SnippingTool|ScreenSketch|explorer)$' -or -not $owner) { T 'Screenshot diambil' 'Screenshot taken' } else { T 'Gambar disalin' 'Image copied' }
+    $g = New-Columns 'Auto', '*', 'Auto'
+    $g.Margin = '9,0,10,0'
+    $ph = New-Object System.Windows.Controls.Border
+    $ratio = $thumb.PixelWidth / [Math]::Max(1.0, $thumb.PixelHeight)
+    $ph.Height = 38; $ph.Width = [Math]::Min(68, [Math]::Max(26, 38 * $ratio))
+    $ph.CornerRadius = New-Object System.Windows.CornerRadius(7)
+    $ib = New-Object System.Windows.Media.ImageBrush($thumb); $ib.Stretch = 'UniformToFill'; $ib.Freeze()
+    $ph.Background = $ib; $ph.BorderBrush = Brush '#33FFFFFF'; $ph.BorderThickness = '1'
+    Add-Cell $g $ph 0
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $sp.Margin = '11,0,8,0'; $sp.VerticalAlignment = 'Center'
+    [void]$sp.Children.Add((New-Label $title 12.5 '#FFFFFF' 'SemiBold'))
+    [void]$sp.Children.Add((New-Label (T 'Tersalin ke clipboard' 'Copied to the clipboard') 11 '#A1A1A6'))
+    Add-Cell $g $sp 1
+    $btns = New-Object System.Windows.Controls.StackPanel
+    $btns.Orientation = 'Horizontal'; $btns.VerticalAlignment = 'Center'
+    $ob = New-RoundButton $GLYPH_OPEN '#55FFFFFF' (T 'Buka' 'Open'); $ob.Width = 26; $ob.Height = 26; $ob.CornerRadius = New-Object System.Windows.CornerRadius(13); $ob.Cursor = 'Hand'; $ob.Margin = '0,0,6,0'
+    $ob.Child.FontSize = 11
+    $ob.Add_MouseLeftButtonUp({ param($s, $e) $e.Handled = $true; Open-ClipImage })
+    $sb = New-RoundButton $GLYPH_SAVE '#55FFFFFF' (T 'Simpan ke Pictures\Screenshots' 'Save to Pictures\Screenshots'); $sb.Width = 26; $sb.Height = 26; $sb.CornerRadius = New-Object System.Windows.CornerRadius(13); $sb.Cursor = 'Hand'
+    $sb.Child.FontSize = 11
+    $sb.Add_MouseLeftButtonUp({ param($s, $e) $e.Handled = $true; Save-ClipImage })
+    [void]$btns.Children.Add($ob); [void]$btns.Children.Add($sb)
+    Add-Cell $g $btns 2
+    Show-Activity 'shot' $g 300 56 (Rgb 10 132 255) 4500
+}
+# Gambar di clipboard ditulis ke berkas PNG (dibaca lagi saat tombol diklik: tidak ada salinan besar yang disimpan)
+function Save-ClipImageTo($path) {
+    $dir = Split-Path $path
+    if (-not (Test-Path $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+    $png = $null
+    try { if ([System.Windows.Clipboard]::ContainsData('PNG')) { $png = [System.Windows.Clipboard]::GetData('PNG') } } catch {}
+    if ($png -is [System.IO.Stream]) {
+        $fs = [IO.File]::Create($path)
+        try { $png.CopyTo($fs) } finally { $fs.Close(); $png.Dispose() }
+        return $true
+    }
+    $img = $null
+    try { $img = [System.Windows.Clipboard]::GetImage() } catch {}
+    if (-not $img) { return $false }
+    $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+    $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($img))
+    $fs = [IO.File]::Create($path)
+    try { $enc.Save($fs) } finally { $fs.Close() }
+    $true
+}
+function Open-ClipImage {
+    $dir = Join-Path $env:TEMP 'MiniIsland'
+    # Berkas sementara yang lebih dari sehari dibersihkan
+    try { Get-ChildItem $dir -Filter 'clip-*.png' -ErrorAction Stop | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Force -ErrorAction SilentlyContinue } catch {}
+    $p = Join-Path $dir ('clip-{0:yyyyMMdd-HHmmss}.png' -f (Get-Date))
+    try {
+        if (Save-ClipImageTo $p) { Start-Process -FilePath $p; End-Activity }
+        else { Show-Info (T 'Gambarnya sudah tidak ada di clipboard' 'The image is no longer on the clipboard') }
+    } catch { Log "clip open: $_"; Show-Info (T 'Gambar tidak bisa dibuka' 'Could not open the image') }
+}
+function Save-ClipImage {
+    $dir = Join-Path ([Environment]::GetFolderPath('MyPictures')) 'Screenshots'
+    $p = Join-Path $dir ('Screenshot {0:yyyy-MM-dd HHmmss}.png' -f (Get-Date))
+    try {
+        if (Save-ClipImageTo $p) { Show-Info ((T 'Tersimpan di ' 'Saved to ') + 'Pictures\Screenshots') }
+        else { Show-Info (T 'Gambarnya sudah tidak ada di clipboard' 'The image is no longer on the clipboard') }
+    } catch { Log "clip save: $_"; Show-Info (T 'Gambar tidak bisa disimpan' 'Could not save the image') }
 }
 
 # ---------- Timer & stopwatch ----------
@@ -5770,8 +6156,72 @@ function Check-Sensors {
 $script:clock = $null
 # Semua waktu timer memakai UTC: jam lokal bisa melompat (pergantian musim panas, jam diubah), UTC tidak
 function Start-Countdown($min) {
-    $script:clock = @{ Kind = 'timer'; Running = $true; End = [DateTime]::UtcNow.AddMinutes($min); Left = [TimeSpan]::FromMinutes($min) }
+    $script:clock = @{ Kind = 'timer'; Running = $true; End = [DateTime]::UtcNow.AddMinutes($min); Left = [TimeSpan]::FromMinutes($min); Total = [TimeSpan]::FromMinutes($min) }
     Clock-Changed
+}
+# Pomodoro: fokus 25 menit, istirahat 5 menit; setelah fokus ke-4 istirahat panjang 15 menit, lalu mulai lagi.
+# Fase berikutnya mulai sendiri (dengan bunyi & pemberitahuan); berhenti dengan tombol stop di daftar.
+$POMO_FOCUS = 25; $POMO_SHORT = 5; $POMO_LONG = 15
+$POMO_BREAK_COLOR = Rgb 48 209 88
+function Start-PomoPhase($phase, $round) {
+    $min = switch ($phase) { 'focus' { $POMO_FOCUS } 'long' { $POMO_LONG } default { $POMO_SHORT } }
+    $script:clock = @{ Kind = 'timer'; Running = $true; End = [DateTime]::UtcNow.AddMinutes($min); Left = [TimeSpan]::FromMinutes($min)
+        Total = [TimeSpan]::FromMinutes($min); Pomo = @{ Phase = $phase; Round = $round } }
+    Clock-Changed
+}
+function Start-Pomodoro { Start-PomoPhase 'focus' 1 }
+function Pomo-Next($p) {
+    if ($p.Phase -eq 'focus') { $next = if ($p.Round -ge 4) { 'long' } else { 'short' }; $round = $p.Round }
+    else { $next = 'focus'; $round = if ($p.Phase -eq 'long') { 1 } else { $p.Round + 1 } }
+    Start-PomoPhase $next $round
+    try { $script:alarm = New-Object System.Media.SoundPlayer (Join-Path $env:WINDIR 'Media\Alarm01.wav'); $script:alarm.Play() } catch {}
+    if ($script:fullscreen -or $script:exiting) { return }
+    $title = if ($next -eq 'focus') { (T 'Waktunya fokus lagi' 'Back to focus') + " ($round/4)" } elseif ($next -eq 'long') { T 'Istirahat panjang 15 menit' 'Long break: 15 minutes' } else { T 'Istirahat 5 menit' 'Break: 5 minutes' }
+    $sub = if ($next -eq 'focus') { T "$POMO_FOCUS menit" "$POMO_FOCUS minutes" } else { T 'Istirahatkan mata dari layar' 'Rest your eyes from the screen' }
+    Show-ClockAlert $title $sub (Get-ClockColor) 7000
+}
+function Get-ClockColor { if ($script:clock -and $script:clock.Pomo -and $script:clock.Pomo.Phase -ne 'focus') { $POMO_BREAK_COLOR } else { $CLOCK_COLOR } }
+function Get-ClockName {
+    $c = $script:clock
+    if ($c.Pomo) { if ($c.Pomo.Phase -eq 'focus') { (T 'Fokus' 'Focus') + " $($c.Pomo.Round)/4" } else { T 'Istirahat' 'Break' } }
+    elseif ($c.Kind -eq 'timer') { 'Timer' } else { 'Stopwatch' }
+}
+# Sisa waktu timer (1 = penuh, 0 = habis); $null untuk stopwatch
+function Get-ClockFrac {
+    $c = $script:clock
+    if (-not $c -or $c.Kind -ne 'timer' -or -not $c.Total -or $c.Total.TotalSeconds -le 0) { return $null }
+    (Get-ClockSpan).TotalSeconds / $c.Total.TotalSeconds
+}
+# Cincin progress di sekeliling ikon timer: menyusut searah jarum jam seiring waktu berjalan
+function New-ClockRing($size, $color, $glyphSize) {
+    $g = New-Object System.Windows.Controls.Grid
+    $g.Width = $size; $g.Height = $size; $g.VerticalAlignment = 'Center'
+    $track = New-Object System.Windows.Shapes.Ellipse
+    $track.Stroke = New-Object System.Windows.Media.SolidColorBrush((Rgb $color.R $color.G $color.B 70)); $track.StrokeThickness = 2
+    $arc = New-Object System.Windows.Shapes.Path
+    $arc.Stroke = New-Object System.Windows.Media.SolidColorBrush($color); $arc.StrokeThickness = 2
+    $arc.StrokeStartLineCap = 'Round'; $arc.StrokeEndLineCap = 'Round'
+    $gl = New-Glyph $GLYPH_CLOCK $glyphSize $color; $gl.HorizontalAlignment = 'Center'
+    [void]$g.Children.Add($track); [void]$g.Children.Add($arc); [void]$g.Children.Add($gl)
+    $g.Tag = @{ Arc = $arc; Size = [double]$size }
+    Set-ClockRing $g (Get-ClockFrac)
+    $g
+}
+function Set-ClockRing($ring, $frac) {
+    if (-not $ring -or $null -eq $frac) { return }
+    $frac = [Math]::Max(0.0, [Math]::Min(1.0, [double]$frac))
+    $sz = $ring.Tag.Size; $r = ($sz - 2) / 2; $c = $sz / 2
+    if ($frac -ge 0.999) { $ring.Tag.Arc.Data = New-Object System.Windows.Media.EllipseGeometry((New-Object System.Windows.Point($c, $c)), $r, $r); return }
+    if ($frac -le 0.001) { $ring.Tag.Arc.Data = $null; return }
+    $a = $frac * 2 * [Math]::PI
+    $fig = New-Object System.Windows.Media.PathFigure
+    $fig.StartPoint = New-Object System.Windows.Point($c, ($c - $r))
+    $end = New-Object System.Windows.Point(($c + $r * [Math]::Sin($a)), ($c - $r * [Math]::Cos($a)))
+    [void]$fig.Segments.Add((New-Object System.Windows.Media.ArcSegment($end, (New-Object System.Windows.Size($r, $r)), 0, ($frac -gt 0.5), 'Clockwise', $true)))
+    $geo = New-Object System.Windows.Media.PathGeometry
+    [void]$geo.Figures.Add($fig)
+    $geo.Freeze()
+    $ring.Tag.Arc.Data = $geo
 }
 function Start-Stopwatch {
     $script:clock = @{ Kind = 'stopwatch'; Running = $true; Start = [DateTime]::UtcNow; Acc = [TimeSpan]::Zero }
@@ -5808,9 +6258,12 @@ function Format-Clock($ts) {
 function New-ClockMini {
     $g = New-Columns 'Auto', '*'
     $g.Margin = '9,0,11,0'
-    Add-Cell $g (New-Glyph $GLYPH_CLOCK 12 $CLOCK_COLOR) 0
+    $cc = Get-ClockColor
+    $script:miniRing = $null
+    if ($null -ne (Get-ClockFrac)) { $script:miniRing = New-ClockRing 18 $cc 8; Add-Cell $g $script:miniRing 0 }
+    else { Add-Cell $g (New-Glyph $GLYPH_CLOCK 12 $cc) 0 }
     $t = New-Label (Format-Clock (Get-ClockSpan)) 12 '#FFFFFF' 'SemiBold'
-    $t.Foreground = New-Object System.Windows.Media.SolidColorBrush($CLOCK_COLOR)
+    $t.Foreground = New-Object System.Windows.Media.SolidColorBrush($cc)
     $t.HorizontalAlignment = 'Right'; $t.Typography.NumeralAlignment = 'Tabular'
     Add-Cell $g $t 1
     $script:miniClockText = $t
@@ -5824,6 +6277,7 @@ function Update-Bubble {
     if ($show -eq [bool]$bubble.Tag) { return }
     $bubble.Tag = $show
     $bubbleGlyph.Text = $GLYPH_CLOCK
+    $bubbleGlyph.Foreground = New-Object System.Windows.Media.SolidColorBrush((Get-ClockColor))
     $bubbleText.Text = Format-Clock (Get-ClockSpan)
     $w = if ($show) { 64 } else { 0 }
     Animate $bubble ([System.Windows.FrameworkElement]::WidthProperty) $w 320
@@ -5844,29 +6298,37 @@ $clockTimer.Add_Tick({
     if ($txt -eq $script:clockShown) { return }
     $script:clockShown = $txt
     foreach ($t in $script:miniClockText, $bubbleText, $script:listClockText) { if ($t) { $t.Text = $txt } }
+    $f = Get-ClockFrac
+    foreach ($r in $script:miniRing, $script:listRing) { Set-ClockRing $r $f }
 })
 
 function Clock-Changed {
     $script:clockShown = $null
-    if ($script:clock) { $clockTimer.Start() } else { $clockTimer.Stop(); $script:miniClockText = $null }
+    if ($script:clock) { $clockTimer.Start() } else { $clockTimer.Stop(); $script:miniClockText = $null; $script:miniRing = $null; $script:listRing = $null }
+    if ($bubble.Tag) { $bubbleGlyph.Foreground = New-Object System.Windows.Media.SolidColorBrush((Get-ClockColor)) }
     Update-Mini
     Update-Bubble
     if ($script:mode -eq 'list') { Show-List -Refresh }
 }
 
 function Timer-Done {
+    $pomo = if ($script:clock) { $script:clock.Pomo } else { $null }
+    if ($pomo) { Pomo-Next $pomo; return }
     Stop-Clock
     try { $script:alarm = New-Object System.Media.SoundPlayer (Join-Path $env:WINDIR 'Media\Alarm01.wav'); $script:alarm.Play() } catch {}
     if ($script:fullscreen -or $script:exiting) { return }
-    # Penting: boleh menimpa kartu yang sedang terbuka (bukan saat aplikasi fullscreen)
+    Show-ClockAlert (T 'Timer selesai' 'Timer done') (T 'Klik untuk menutup' 'Click to dismiss') $CLOCK_COLOR 12000
+}
+# Pemberitahuan timer: penting, boleh menimpa kartu yang sedang terbuka (bukan saat aplikasi fullscreen)
+function Show-ClockAlert($title, $sub, $color, $ms) {
     $g = New-Columns 'Auto', '*'
     $g.Margin = '16,0,18,0'
-    $gl = New-Glyph $GLYPH_CLOCK 18 $CLOCK_COLOR
+    $gl = New-Glyph $GLYPH_CLOCK 18 $color
     Add-Cell $g $gl 0
     $sp = New-Object System.Windows.Controls.StackPanel
     $sp.Margin = '12,0,0,0'; $sp.VerticalAlignment = 'Center'
-    [void]$sp.Children.Add((New-Label (T 'Timer selesai' 'Timer done') 13 '#FFFFFF' 'SemiBold'))
-    [void]$sp.Children.Add((New-Label (T 'Klik untuk menutup' 'Click to dismiss') 11 '#A1A1A6'))
+    [void]$sp.Children.Add((New-Label $title 13 '#FFFFFF' 'SemiBold'))
+    [void]$sp.Children.Add((New-Label $sub 11 '#A1A1A6'))
     Add-Cell $g $sp 1
     # Ikon berdenyut pelan selama pemberitahuan tampil
     $pulse = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, 0.35, (New-Object System.Windows.Duration (Ms 650)))
@@ -5874,7 +6336,7 @@ function Timer-Done {
     [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($pulse, $AMBIENT_FPS)
     $gl.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $pulse)
     Track-Anim $gl $gl ([System.Windows.UIElement]::OpacityProperty)
-    Show-Activity 'timerdone' $g 260 52 $CLOCK_COLOR 12000 'dismiss'
+    Show-Activity 'timerdone' $g 270 52 $color $ms 'dismiss'
 }
 
 # Baris timer di bagian atas daftar: ikon | nama | waktu | jeda/lanjut | hentikan
@@ -5883,15 +6345,18 @@ function New-ClockRow {
     $row = New-Object System.Windows.Controls.Border
     $row.Height = 44; $row.Margin = '0,0,0,4'; $row.Padding = '10,0,8,0'
     $row.CornerRadius = New-Object System.Windows.CornerRadius(14)
-    $row.Background = Row-Brush $CLOCK_COLOR $false
+    $cc = Get-ClockColor
+    $row.Background = Row-Brush $cc $false
     $g = New-Columns 'Auto', '*', 'Auto', 'Auto', 'Auto'
     $row.Child = $g
-    Add-Cell $g (New-Glyph $GLYPH_CLOCK 15 $CLOCK_COLOR) 0
-    $name = if ($c.Kind -eq 'timer') { 'Timer' } else { 'Stopwatch' }
+    $script:listRing = $null
+    if ($null -ne (Get-ClockFrac)) { $script:listRing = New-ClockRing 24 $cc 10; Add-Cell $g $script:listRing 0 }
+    else { Add-Cell $g (New-Glyph $GLYPH_CLOCK 15 $cc) 0 }
+    $name = Get-ClockName
     $l = New-Label $name 12.5 '#FFFFFF' 'SemiBold'; $l.Margin = '10,0,0,0'
     Add-Cell $g $l 1
     $t = New-Label (Format-Clock (Get-ClockSpan)) 17 '#FFFFFF' 'SemiBold'
-    $t.Foreground = New-Object System.Windows.Media.SolidColorBrush($CLOCK_COLOR)
+    $t.Foreground = New-Object System.Windows.Media.SolidColorBrush($cc)
     $t.Typography.NumeralAlignment = 'Tabular'; $t.Margin = '0,0,10,0'
     Add-Cell $g $t 2
     $script:listClockText = $t
@@ -6043,6 +6508,15 @@ function Remove-IslandItem($id) {
 # Tampil sekali setelah island diperbarui (pop-up, lalu tetap di daftar notifikasi sampai dihapus), dan lewat
 # menu "Yang baru di versi ini". Terbaru dulu; tiap versi berisi poin singkat dalam dua bahasa.
 $CHANGELOG = @(
+    @{ V = '1.4.0'
+        Id = @('Ikon musik sekarang bergerak mengikuti irama lagu (bisa dimatikan: roda gigi > Ikon musik)',
+            'Screenshot yang baru diambil muncul di island dengan tombol Buka & Simpan; teks dan file yang disalin juga muncul sebentar',
+            'Pil Caps Lock nyala/mati, dan titik mikrofon (oranye) bisa diklik untuk membisukan mic',
+            'Mode Pomodoro di Timer: fokus 25 menit, istirahat 5 menit, dengan cincin progress')
+        En = @('The music icon now moves with the beat of the song (turn it off: gear > Music icon)',
+            'A screenshot you just took shows in the island with Open & Save buttons; copied text and files show briefly too',
+            'Caps Lock on/off pill, and the orange microphone dot can be clicked to mute the mic',
+            'Pomodoro mode in Timer: 25 minutes of focus, 5 minutes of break, with a progress ring') }
     @{ V = '1.3.11'
         Id = @('Pengaturan sekarang hanya lewat tombol roda gigi di kanan bawah daftar; klik kanan tidak lagi membuka menu',
             'Klik roda gigi sekali lagi menutup menu (dulu menu malah terbuka ulang)')
@@ -6369,6 +6843,7 @@ $onToggle = {
         'MicCam' { Check-Sensors }
         'AppVolume' { Update-VolumeUI }
         'HideInCapture' { Set-CaptureHidden }
+        'EqReact' { Rebuild-Eq }
         'Glow' {
             $showing = $script:mode -eq 'media' -or ($script:mode -eq 'idle' -and $script:miniOn -and $script:miniKey -ne 'clock') -or ($script:mode -eq 'list' -and $script:listPage -ne 'notif')
             if ($script:media -and $showing) { Set-Theme $script:media.Accent }
@@ -6398,6 +6873,8 @@ function Build-Menu {
     Add-Sep $menu
 
     $cm = Add-MI $menu (New-MI 'Timer')
+    [void](Add-MI $cm (New-MI (T 'Pomodoro (fokus 25 + istirahat 5 menit)' 'Pomodoro (25 min focus + 5 min break)') $null { Start-Pomodoro }))
+    Add-Sep $cm
     $startTimer = { param($s, $e) Start-Countdown $s.Tag }
     foreach ($min in 1, 3, 5, 10, 15, 25, 30, 60) {
         [void](Add-MI $cm (New-MI $(if ($min -eq 1) { T '1 menit' '1 minute' } else { T "$min menit" "$min minutes" }) $min $startTimer))
@@ -6421,6 +6898,9 @@ function Build-Menu {
     [void](Add-MI $sm (New-MI (T 'Cahaya warna album' 'Album color glow') 'Glow' $onToggle -Check -Checked $script:settings.Glow))
     [void](Add-MI $sm (New-MI (T 'Pop-up lagu memudar saat kursor mendekat' 'Song pop-up fades when the mouse is near') 'PopupFade' $onToggle -Check -Checked $script:settings.PopupFade))
     [void](Add-MI $sm (New-MI (T 'Sembunyikan island di screenshot & rekaman layar' 'Hide the island in screenshots & screen recordings') 'HideInCapture' $onToggle -Check -Checked $script:settings.HideInCapture))
+    [void](Add-MI $sm (New-MI (T 'Screenshot yang baru diambil' 'Screenshots you just took') 'ShowShots' $onToggle -Check -Checked $script:settings.ShowShots))
+    [void](Add-MI $sm (New-MI (T 'Teks & file yang disalin' 'Copied text & files') 'ShowCopies' $onToggle -Check -Checked $script:settings.ShowCopies))
+    [void](Add-MI $sm (New-MI (T 'Caps Lock nyala / mati' 'Caps Lock on / off') 'CapsLock' $onToggle -Check -Checked $script:settings.CapsLock))
     $em = Add-MI $menu (New-MI (T 'Ikon musik' 'Music icon'))
     $pickEq = {
         param($s, $e)
@@ -6432,6 +6912,8 @@ function Build-Menu {
     }
     Add-Sep $em
     [void](Add-MI $em (New-MI (T 'Acak tiap lagu' 'Shuffle per song') 'random' $pickEq -Check -Checked ($script:settings.EqStyle -eq 'random') -Stay))
+    Add-Sep $em
+    [void](Add-MI $em (New-MI (T 'Mengikuti irama lagu' 'Moves with the music') 'EqReact' $onToggle -Check -Checked $script:settings.EqReact))
     $xm = Add-MI $menu (New-MI (T 'Mode hemat daya' 'Power saving mode'))
     $pickEco = {
         param($s, $e)
@@ -7154,6 +7636,17 @@ $window.Add_Loaded({
     Show-Intro
     try { $script:flashWatcher = New-Object FlashWatcher } catch { Log "flash watcher: $_" }
     try {
+        $script:clipWatcher = New-Object ClipWatcher
+        $script:clipWatcher.add_Changed({ try { On-ClipboardChange } catch { Log "clipboard: $_" } })
+    } catch { Log "clip watcher: $_" }
+    try {
+        [KeyLocks]::add_CapsChanged({ try { Show-CapsPill ([KeyLocks]::Caps) } catch { Log "caps: $_" } })
+        [KeyLocks]::Start()
+    } catch { Log "caps lock: $_" }
+    # Titik mikrofon: area klik setinggi 12 piksel (titiknya tetap di atas)
+    $micDot.VerticalAlignment = 'Top'; $camDot.VerticalAlignment = 'Top'; $sensorDots.Height = 12
+    $sensorDots.Add_MouseLeftButtonUp({ param($s, $e) if (-not $script:micClickable) { return }; $e.Handled = $true; try { Toggle-MicMute } catch { Log "mic mute: $_" } })
+    try {
         $script:mediaMgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
     } catch { Log "media manager: $_" }
     try {
@@ -7182,6 +7675,8 @@ $window.Add_Loaded({
 })
 $window.Add_Closed({
     if ($script:flashWatcher) { $script:flashWatcher.Stop() }
+    if ($script:clipWatcher) { $script:clipWatcher.Stop() }
+    try { [KeyLocks]::Stop() } catch {}
     if ($script:volWatcher) { $script:volWatcher.Stop() }
     if ($script:brightWatcher) { $script:brightWatcher.Stop() }
 })

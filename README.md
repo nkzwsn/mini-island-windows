@@ -39,6 +39,13 @@ and what's playing, instead of the toasts in the bottom-right corner.
   it to see which app is using it.
 - **Timer & stopwatch** (settings menu). The time shows in the island, or in a small bubble next to
   it while music plays. Pause or stop it from the notification list.
+- **Pomodoro** (in the Timer menu): 25 minutes of focus and 5 of break, a long break after the fourth
+  round, with a progress ring around the timer icon. Each phase starts by itself with a short sound.
+- **Screenshots & copies**: a screenshot you just took (Win+Shift+S, PrintScreen) shows in the island with
+  a thumbnail and Open / Save buttons; copied text and files show for a moment. Password managers' copies
+  are skipped, and text that looks like a password or token is never shown.
+- **Caps Lock** on/off pill, and click the orange **microphone dot** to mute or unmute your mic (it turns
+  red while muted).
 - **Updates**: a new version shows up once as a pop-up, then stays in the notification list with a short
   list of what changed. Click it to install: the island downloads the new version, keeps your settings
   and saved lyrics, and restarts itself. Afterwards it shows once what's new in that version (see it
@@ -81,9 +88,9 @@ click the **gear** at its bottom right. The menu has:
 - Show: volume & brightness changes, charging & low battery, microphone / camera dots, Bluetooth
   headset, album color glow, whether the song pop-up fades when the mouse is near, and whether the
   island is hidden from screenshots, recordings and screen sharing (on by default; it stays visible on
-  your screen)
+  your screen), screenshots you just took, copied text & files, and Caps Lock
 - Music icon: bars, wave, spectrum, dots, vinyl record, or shuffle per song (the menu stays open so you
-  can try each one)
+  can try each one), and whether it moves with the beat of the song
 - Power saving mode: Automatic (on for PCs without graphics acceleration and laptops on battery),
   Always, or Off. Animations then run at half your refresh rate, with even pacing
 - Monitor (and moving automatically to another monitor), language, check for updates, what's new in this version, restart, quit
