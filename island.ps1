@@ -9,7 +9,7 @@ try { if ((Get-Item $logFile -ErrorAction Stop).Length -gt 512KB) { Remove-Item 
 function Log($msg) { try { Add-Content -Path $logFile -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $msg) } catch {} }
 
 # Versi ini dibandingkan dengan file VERSION di GitHub untuk cek update
-$APP_VERSION = '1.4.5'
+$APP_VERSION = '1.4.6'
 $REPO_URL = 'https://github.com/nkzwsn/mini-island-windows'
 
 # Pengaturan yang diingat antar-restart (diatur lewat menu klik kanan)
@@ -573,7 +573,14 @@ using System.Windows.Media;
 using System.Windows.Shapes;
 public class IslandWave {
     public readonly Grid Root = new Grid();
-    public bool Playing = true;
+    bool playing = true, loaded;
+    // Dijeda: tidak lagi dipanggil tiap frame; digambar ulang hanya saat titik progress bergeser (seek)
+    public bool Playing { get { return playing; } set { if (playing == value) return; playing = value; Sync(); } }
+    void Sync() {
+        bool want = loaded && playing;
+        if (want && !hooked) { CompositionTarget.Rendering += OnRender; hooked = true; }
+        else if (!want && hooked) { CompositionTarget.Rendering -= OnRender; hooked = false; }
+    }
     readonly Path[] paths;
     readonly double[] lens, lens2, speeds, speeds2, shifts, shifts2, sharp, amps, breathW, breathP, starts, ends;
     readonly byte[] topA, footA;
@@ -635,8 +642,9 @@ public class IslandWave {
             paths[i] = new Path { Fill = fill };
             Root.Children.Add(paths[i]);
         }
-        Root.Loaded += (s, e) => { if (!hooked) { CompositionTarget.Rendering += OnRender; hooked = true; } };
-        Root.Unloaded += (s, e) => { if (hooked) { CompositionTarget.Rendering -= OnRender; hooked = false; } };
+        Root.Loaded += (s, e) => { loaded = true; Sync(); if (!playing) { lastDraw = -1; OnRender(null, EventArgs.Empty); } };
+        Root.Unloaded += (s, e) => { loaded = false; Sync(); };
+        if (knob != null) knob.Changed += (s, e) => { if (loaded && !playing) OnRender(null, EventArgs.Empty); };
     }
 
     static double Smooth(double u) { if (u <= 0) return 0; if (u >= 1) return 1; return u * u * (3 - 2 * u); }
@@ -646,7 +654,7 @@ public class IslandWave {
         double W = Root.ActualWidth;
         double X = Math.Min(W, Math.Max(0, knob.X + knobHalf));
         double t;
-        if (Playing) { t = now; frozenT = -1; if (lastDraw >= 0 && now - lastDraw < FrameTime) return; }
+        if (playing) { t = now; frozenT = -1; if (lastDraw >= 0 && now - lastDraw < FrameTime) return; }
         else { if (frozenT < 0) frozenT = now; t = frozenT; if (X == lastX && lastDraw >= 0) return; }
         lastDraw = now; lastX = X;
         // Tinggi gelombang dibatasi panjang bar (maks ~11% panjangnya): bar pendek di awal lagu dapat
@@ -1317,11 +1325,11 @@ $xaml = @'
           <Border x:Name="NIconHost" VerticalAlignment="Center"/>
           <StackPanel Grid.Column="1" Margin="10,0,8,0" VerticalAlignment="Center">
             <TextBlock x:Name="NTitle" Foreground="White" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-            <TextBlock x:Name="NBody" Foreground="#B8B8BD" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+            <TextBlock x:Name="NBody" Foreground="#C9C9CE" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
           </StackPanel>
           <StackPanel Grid.Column="2" VerticalAlignment="Center">
             <TextBlock x:Name="NAppName" FontSize="10.5" FontWeight="SemiBold" HorizontalAlignment="Right" MaxWidth="80" TextTrimming="CharacterEllipsis"/>
-            <TextBlock x:Name="NApp" Foreground="#8E8E93" FontSize="10.5" HorizontalAlignment="Right" Margin="0,1,0,0"/>
+            <TextBlock x:Name="NApp" Foreground="#A9A9AF" FontSize="10.5" HorizontalAlignment="Right" Margin="0,1,0,0"/>
           </StackPanel>
         </Grid>
         </Grid>
@@ -1336,13 +1344,16 @@ $xaml = @'
       </Grid>
     </Border>
     </Grid>
-    <Border x:Name="Bubble" Height="24" Width="0" Opacity="0" CornerRadius="12" Margin="0" VerticalAlignment="Top"
+    <!-- Kanvas selebar 0: gelembung tampil di kanan island tanpa ikut dihitung lebar baris, jadi island tetap di tengah -->
+    <Canvas Width="0" VerticalAlignment="Top">
+    <Border x:Name="Bubble" Height="24" Width="0" Opacity="0" CornerRadius="12" Canvas.Left="6"
             Background="#E6000000" BorderThickness="1" BorderBrush="#40FFFFFF" IsHitTestVisible="False" ClipToBounds="True">
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
         <TextBlock x:Name="BubbleGlyph" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" Foreground="#FF9F0A" VerticalAlignment="Center"/>
-        <TextBlock x:Name="BubbleText" FontSize="10.5" FontWeight="SemiBold" Foreground="#FF9F0A" Margin="4,0,0,0" VerticalAlignment="Center"/>
+        <TextBlock x:Name="BubbleText" FontSize="10.5" FontWeight="SemiBold" Foreground="#FF9F0A" Margin="4,0,0,0" VerticalAlignment="Center" Typography.NumeralAlignment="Tabular"/>
       </StackPanel>
     </Border>
+    </Canvas>
     </StackPanel>
   </Grid>
 </Window>
@@ -1381,8 +1392,16 @@ using System;
 using System.Windows;
 using System.Windows.Media.Animation;
 public static class IslandAnim {
+    // Windows "Show animations" dimatikan: gerakan langsung ke posisi akhir, hanya fade singkat yang tersisa
+    public static bool Reduced;
+    static void Calm(DependencyProperty prop, ref double ms, ref double delay, ref bool bouncy) {
+        if (!Reduced) return;
+        ms = prop == UIElement.OpacityProperty ? Math.Min(ms, 120) : 1;
+        delay = 0; bouncy = false;
+    }
     // Menuju $to dari nilai sekarang (atau dari $from), melambat di akhir; $bouncy: sedikit memantul
     public static void To(IAnimatable el, DependencyProperty prop, double to, double ms, double delay, double? from, bool bouncy, int fps) {
+        Calm(prop, ref ms, ref delay, ref bouncy);
         var a = new DoubleAnimation { To = to };
         if (from.HasValue) a.From = from.Value;
         a.Duration = new Duration(TimeSpan.FromMilliseconds(ms));
@@ -1395,6 +1414,7 @@ public static class IslandAnim {
     }
     // Dari $from ke $to, melambat di akhir
     public static void Ease(IAnimatable el, DependencyProperty prop, double from, double to, double ms, double delay, int fps) {
+        bool nb = false; Calm(prop, ref ms, ref delay, ref nb);
         var a = new DoubleAnimation(from, to, new Duration(TimeSpan.FromMilliseconds(ms)));
         a.BeginTime = TimeSpan.FromMilliseconds(delay);
         a.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
@@ -1431,11 +1451,12 @@ function Resize-Island($w, $h, $radius, [switch]$Smooth, $Ms = 0) {
     $w0 = $island.ActualWidth; $h0 = $island.ActualHeight
     [IslandShape]::Target($w0, $h0, $island.CornerRadius.TopLeft, [double]$w, [double]$h, [double]$radius)
     if ([Math]::Abs($w - $w0) -lt 0.5 -and [Math]::Abs($h - $h0) -lt 0.5) { Set-IslandShape }
-    $ms = if ($Ms -gt 0) { $Ms } elseif ($Smooth) { 520 } else { 420 }
+    $ms = if ($Ms -gt 0) { $Ms } elseif ($Smooth) { 320 } else { 420 }
     $script:islandTarget = @{ W = [double]$w; H = [double]$h; Ms = $ms }
     Request-FitView
-    Animate $island ([System.Windows.FrameworkElement]::WidthProperty) $w $ms 0 $null (-not $Smooth)
-    Animate $island ([System.Windows.FrameworkElement]::HeightProperty) $h $ms 0 $null (-not $Smooth)
+    # Pantulan hanya saat membesar; mengecil berhenti mulus di ukurannya (tidak menukik di bawah target)
+    Animate $island ([System.Windows.FrameworkElement]::WidthProperty) $w $ms 0 $null ((-not $Smooth) -and $w -gt $w0)
+    Animate $island ([System.Windows.FrameworkElement]::HeightProperty) $h $ms 0 $null ((-not $Smooth) -and $h -gt $h0)
 }
 
 # Kotak tampilan aktif langsung diberi ukuran akhir island. Isi ditata sekali; selama island beranimasi
@@ -1487,13 +1508,13 @@ function Show-View($name, [switch]$Replay) {
         $el = $views[$v]
         if ($v -eq $name) {
             $from = if ($Replay) { 0 } else { $null }
-            Animate $el ([System.Windows.UIElement]::OpacityProperty) 1 340 120 $from
+            Animate $el ([System.Windows.UIElement]::OpacityProperty) 1 220 60 $from
             $script:viewTargets[$v] = 1
             # Masuk sambil naik sedikit (daftar punya animasi geser sendiri)
             if ($Replay -and $v -ne 'ListView') {
                 $tt = New-Object System.Windows.Media.TranslateTransform(0, 6)
                 $el.RenderTransform = $tt
-                Animate60 $tt ([System.Windows.Media.TranslateTransform]::YProperty) 6.0 0.0 420 120
+                Animate60 $tt ([System.Windows.Media.TranslateTransform]::YProperty) 6.0 0.0 280 60
             }
             $el.IsHitTestVisible = $true
         } else {
@@ -1552,8 +1573,8 @@ function Get-Accent($icon, $key) {
 # Satu kuas latar dipakai terus; ganti warna (lagu/aplikasi lain) dianimasikan, bukan diganti mendadak
 $script:themeBrush = $null
 function Set-Theme($c) {
-    # Latar semi-transparan supaya tidak terlalu mencolok; teks tetap penuh
-    $alpha = 170
+    # Latar sedikit tembus; cukup pekat supaya teks abu tetap terbaca di atas jendela putih
+    $alpha = 205
     $tint = Rgb ($c.R * 0.3 + 6) ($c.G * 0.3 + 6) ($c.B * 0.3 + 7) $alpha
     if (-not $script:themeBrush) {
         $lg = New-Object System.Windows.Media.LinearGradientBrush
@@ -1584,6 +1605,7 @@ function Set-Theme($c) {
 # napasnya dihentikan halus supaya tidak ada animasi yang terus jalan di latar.
 $script:glowBreathing = $false
 function Set-GlowBreath($on) {
+    if ($on -and [IslandAnim]::Reduced) { $on = $false }
     if ([bool]$on -eq $script:glowBreathing) { return }
     $script:glowBreathing = [bool]$on
     $op = [System.Windows.UIElement]::OpacityProperty
@@ -1773,18 +1795,20 @@ function Get-ToastPhoto($id, [switch]$NoNet) {
     } catch { Log "toast photo: $_"; $null }
 }
 
+# Teks satu baris: baris baru, tab, pemisah baris/paragraf Unicode jadi satu spasi
+function One-Line($t) { if (-not $t) { return $t }; ("$t" -replace '\s+', ' ').Trim() }
 function Convert-Notif($un) {
     $app = ''; $aumid = ''
     # Dibaca terpisah: DisplayInfo bisa gagal untuk sebagian aplikasi, AUMID-nya tetap dibutuhkan (ikon, klik untuk membuka)
     try { $aumid = $un.AppInfo.AppUserModelId } catch {}
-    try { $app = [IslandText]::Safe([string]$un.AppInfo.DisplayInfo.DisplayName, 120) } catch {}
+    try { $app = One-Line ([IslandText]::Safe([string]$un.AppInfo.DisplayInfo.DisplayName, 120)) } catch {}
     $texts = @()
     try {
         $binding = $un.Notification.Visual.GetBinding([Windows.UI.Notifications.KnownNotificationBindings]::ToastGeneric)
         if ($binding) { $texts = @($binding.GetTextElements() | ForEach-Object { $_.Text }) }
     } catch {}
     # Teks dari aplikasi lain disaring dulu (lihat IslandText)
-    $title = if ($texts.Count -gt 0) { [IslandText]::Safe([string]$texts[0], 300) } else { $app }
+    $title = if ($texts.Count -gt 0) { One-Line ([IslandText]::Safe([string]$texts[0], 300)) } else { $app }
     $body = [IslandText]::Safe(((@($texts | Select-Object -Skip 1) -join ' ') -replace '\s+', ' '), 1000)
     $icon = Get-AppIcon $un $aumid
     [PSCustomObject]@{
@@ -1968,7 +1992,8 @@ function Update-Position {
 
 # Jendela di tengah atas monitor island. Koordinat layar (piksel) diubah ke satuan WPF memakai skala DPI jendela.
 function Set-WindowPosition {
-    $b = (Get-IslandScreen).Bounds
+    # Area kerja (tanpa taskbar): taskbar di atas layar tidak tertutup island
+    $b = (Get-IslandScreen).WorkingArea
     $k = 1.0
     try { $src = [System.Windows.PresentationSource]::FromVisual($window); if ($src) { $k = $src.CompositionTarget.TransformToDevice.M11 } } catch {}
     $left = [Math]::Round(($b.X + $b.Width / 2) / $k - $window.Width / 2)
@@ -2058,7 +2083,16 @@ function Test-Eco {
     } catch { return $false }
 }
 # Status hemat daya berubah (mis. charger dicabut, atau diubah dari menu): animasi latar dibuat ulang dengan fps baru
+# Windows "Show animations" (Settings > Accessibility > Visual effects > Animation effects)
+function Check-Motion {
+    $r = $false
+    try { $r = -not [System.Windows.SystemParameters]::ClientAreaAnimation } catch {}
+    if ($r -eq [IslandAnim]::Reduced) { return }
+    [IslandAnim]::Reduced = $r
+    if ($r -and $script:glowBreathing) { Set-GlowBreath $false }
+}
 function Check-Eco {
+    Check-Motion
     if ((Test-Eco) -eq $script:ecoOn) { return }
     Update-AnimFps
     if ($script:glowBreathing) { $script:glowBreathing = $false; Set-GlowBreath $true }
@@ -2214,8 +2248,8 @@ function Complete-PollMedia($sess, $playing, $app, $old, $props) {
         $cv = Read-Cover $props.Thumbnail
         $tl = Get-Timeline $sess $playing
         $script:media = [PSCustomObject]@{
-            Key = $key; App = $app; Title = [IslandText]::Safe([string]$props.Title, 300); Artist = [IslandText]::Safe([string]$props.Artist, 300)
-            Album = [IslandText]::Safe([string]$props.AlbumTitle, 300)
+            Key = $key; App = $app; Title = (One-Line ([IslandText]::Safe([string]$props.Title, 300))); Artist = (One-Line ([IslandText]::Safe([string]$props.Artist, 300)))
+            Album = (One-Line ([IslandText]::Safe([string]$props.AlbumTitle, 300)))
             Art = $cv.Art; Accent = $cv.Accent; Accent2 = $cv.Accent2; Accent3 = $cv.Accent3; CoverHash = $cv.Hash; CoverChecks = 0
             Playing = $playing; Session = $sess; Pos = $tl.Pos; End = $tl.End; PosAt = (Get-Date)
         }
@@ -2484,6 +2518,11 @@ function Update-ScrollText($cv) {
         $sp.Children[1].Visibility = 'Collapsed'; $cv.OpacityMask = $null
         return
     }
+    if ([IslandAnim]::Reduced) {
+        $sp.Children[1].Visibility = 'Collapsed'; $cv.OpacityMask = $null
+        $sp.Children[0].Width = $W; $sp.Children[0].TextTrimming = 'CharacterEllipsis'
+        return
+    }
     $sp.Children[1].Visibility = 'Visible'
     $cycle = $st.TextW + $SCROLL_GAP
     $hold = 2.0; $run = $cycle / $MARQUEE_SPEED
@@ -2538,7 +2577,7 @@ function New-MediaContent {
     [void]$titleRow.Children.Add($eq)
     # Judul / artis yang terlalu panjang berjalan pelan (bukan dipotong dengan "...")
     [void]$titleRow.Children.Add((New-ScrollText $m.Title 13 'SemiBold' '#FFFFFF'))
-    [void]$mid.Children.Add($titleRow); [void]$mid.Children.Add((New-ScrollText (Get-DisplayArtist $m) 12 'Normal' '#A1A1A6'))
+    [void]$mid.Children.Add($titleRow); [void]$mid.Children.Add((New-ScrollText (Get-DisplayArtist $m) 12 'Normal' '#B9B9BF'))
     [void]$g.Children.Add($mid)
 
     $ctl = New-Object System.Windows.Controls.StackPanel
@@ -2607,7 +2646,7 @@ public static class IslandBackdrop {
 
     const int F = 4;                 // faktor pengecilan
     const double MARGIN = 24;        // DIP ekstra kiri/kanan/bawah, untuk island yang sedang membesar
-    const double TARGET_LUMA = 122;  // terang latar maksimum di bawah teks putih (0-255): kontras ~4:1
+    const double TARGET_LUMA = 100;  // terang latar maksimum di bawah teks putih (0-255): kontras ~5:1 (latar gelap tetap bening)
     static FrameworkElement island;
     static IntPtr hwnd;
     static DispatcherTimer timer;
@@ -2748,7 +2787,7 @@ public static class IslandBackdrop {
         // Kilau tipis dari atas (14 DIP pertama)
         double shineRows = Math.Max(1, 14 * sc / F);
         for (int y = 0; y < sh; y++) {
-            float sh2 = y < shineRows ? (float)(18 * (1 - y / shineRows)) : 0;
+            float sh2 = y < shineRows ? (float)(10 * (1 - y / shineRows)) : 0;
             for (int x = 0; x < sw; x++) {
                 int i = y * sw + x, o = i * 4;
                 outPx[o] = Clamp(b[i] * ia + kb + sh2);
@@ -2760,6 +2799,25 @@ public static class IslandBackdrop {
         return true;
     }
     static byte Clamp(float v) { return v <= 0 ? (byte)0 : v >= 255 ? (byte)255 : (byte)(v + 0.5f); }
+    // Terang (0-255) bagian paling terang sebuah gambar, dirata-rata per blok 8x8 piksel (dipakai menu kaca)
+    public static double MaxLuma(BitmapSource bs) {
+        var f = new FormatConvertedBitmap(bs, PixelFormats.Bgra32, null, 0);
+        int w = f.PixelWidth, h = f.PixelHeight;
+        var px = new byte[w * h * 4];
+        f.CopyPixels(px, w * 4, 0);
+        const int B = 8; double max = 0;
+        for (int by = 0; by < h; by += B)
+            for (int bx = 0; bx < w; bx += B) {
+                double sum = 0; int n = 0;
+                for (int y = by; y < Math.Min(h, by + B); y++)
+                    for (int x = bx; x < Math.Min(w, bx + B); x++) {
+                        int o = (y * w + x) * 4;
+                        sum += 0.0722 * px[o] + 0.7152 * px[o + 1] + 0.2126 * px[o + 2]; n++;
+                    }
+                if (n > 0 && sum / n > max) max = sum / n;
+            }
+        return max;
+    }
     static void BoxH(int w, int h, int rad) {
         float inv = 1f / (2 * rad + 1);
         for (int y = 0; y < h; y++) {
@@ -3233,7 +3291,7 @@ function New-VolumeRow {
     [void]$outer.Children.Add($sl)
 
     $pct = New-Object System.Windows.Controls.TextBlock
-    $pct.Foreground = Brush '#B8B8BD'; $pct.FontSize = 10.5; $pct.MinWidth = 32; $pct.TextAlignment = 'Right'
+    $pct.Foreground = Brush '#C9C9CE'; $pct.FontSize = 10.5; $pct.MinWidth = 32; $pct.TextAlignment = 'Right'
     $pct.VerticalAlignment = 'Center'; $pct.Typography.NumeralAlignment = 'Tabular'
     [System.Windows.Controls.Grid]::SetColumn($pct, 2)
     [void]$outer.Children.Add($pct)
@@ -3331,7 +3389,7 @@ function New-WaveProgress($w) {
     $posText = New-Object System.Windows.Controls.TextBlock
     $endText = New-Object System.Windows.Controls.TextBlock
     foreach ($t in $posText, $endText) {
-        $t.Foreground = Brush '#B8B8BD'; $t.FontSize = 10.5; $t.VerticalAlignment = 'Center'
+        $t.Foreground = Brush '#C9C9CE'; $t.FontSize = 10.5; $t.VerticalAlignment = 'Center'
         $t.FontFamily = 'Segoe UI Variable Text, Segoe UI'
         $t.Typography.NumeralAlignment = 'Tabular'
     }
@@ -3576,7 +3634,7 @@ function Open-Notif($n) {
 function Set-IslandVisible($visible) {
     $island.IsHitTestVisible = $visible
     $to = if ($visible) { 1 } else { 0 }
-    $ms = if ($visible) { 320 } else { 480 }
+    $ms = if ($visible) { 300 } else { 220 }
     Animate $island ([System.Windows.UIElement]::OpacityProperty) $to $ms
 }
 
@@ -3592,7 +3650,7 @@ function Go-Idle {
     $dismissTimer.Stop()
     # Konfirmasi "Hapus semua" tidak boleh terbawa ke daftar berikutnya
     $script:confirmClear = $false; $confirmTimer.Stop()
-    $script:viewFadeOutMs = 300
+    $script:viewFadeOutMs = 200
     if (Want-Mini) { Show-Mini }
     else {
         $script:miniOn = $false; $script:miniVisible = $false; $miniTimer.Stop()
@@ -4637,15 +4695,41 @@ function Build-LyricText($line) {
     $el = $g
     $g.Measure((New-Object System.Windows.Size([double]::PositiveInfinity, [double]::PositiveInfinity)))
     $avail = $MINI_MAX_W - 64
-    if ($g.DesiredSize.Width -gt $avail) {
-        $el = New-Object System.Windows.Controls.Viewbox
-        $el.StretchDirection = 'DownOnly'; $el.Width = $avail; $el.VerticalAlignment = 'Center'
-        $el.Child = $g
+    $pan = $null; $panA = $null
+    $dw = $g.DesiredSize.Width
+    if ($dw -gt $avail) {
+        $MIN_SCALE = 0.68
+        $vb = New-Object System.Windows.Controls.Viewbox
+        $vb.StretchDirection = 'DownOnly'; $vb.VerticalAlignment = 'Center'
+        $vb.Child = $g
+        if ($avail / $dw -ge $MIN_SCALE) { $vb.Width = $avail; $el = $vb }
+        else {
+            # Terlalu panjang untuk dikecilkan: ukuran minimum, lalu digeser pelan dari awal ke akhir baris
+            $vw = $dw * $MIN_SCALE
+            $vb.Width = $vw; $vb.HorizontalAlignment = 'Left'
+            $pan = New-Object System.Windows.Media.TranslateTransform
+            $vb.RenderTransform = $pan
+            $clip = New-Object System.Windows.Controls.Grid
+            $clip.Width = $avail; $clip.ClipToBounds = $true; $clip.VerticalAlignment = 'Center'
+            [void]$clip.Children.Add($vb)
+            $el = $clip
+            $span = if ($ka) { $last } else { [Math]::Max(1.0, ($line.End - $line.T) * 0.85) }
+            $panA = New-Object System.Windows.Media.Animation.DoubleAnimationUsingKeyFrames
+            foreach ($kv in @(@(0.0, 0.0), @(0.15, 0.0), @(0.9, (-($vw - $avail))))) {
+                [void]$panA.KeyFrames.Add((New-Object System.Windows.Media.Animation.EasingDoubleKeyFrame($kv[1], [System.Windows.Media.Animation.KeyTime]::FromTimeSpan([TimeSpan]::FromSeconds($span * $kv[0])))))
+            }
+            $panA.Duration = New-Object System.Windows.Duration ([TimeSpan]::FromSeconds($span))
+            [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($panA, $AMBIENT_FPS)
+        }
     }
     $el.RenderTransform = New-Object System.Windows.Media.TranslateTransform
-    @{ El = $el; Line = $line; S1 = $s1; S2 = $s2; Ka = $ka; Kb = $kb; Key = (Get-LyricTextKey) }
+    @{ El = $el; Line = $line; S1 = $s1; S2 = $s2; Ka = $ka; Kb = $kb; Pan = $pan; PanA = $panA; Key = (Get-LyricTextKey) }
 }
 function Start-LyricText($v, $pos) {
+    if ($v.Pan -and $v.PanA) {
+        $v.PanA.BeginTime = [TimeSpan]::FromSeconds(-[Math]::Max(0.0, $pos - $v.Line.T))
+        $v.Pan.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $v.PanA)
+    }
     if ($v.Ka) {
         # Mulai dari tengah jalan kalau baris ini sudah dinyanyikan sebagian (BeginTime negatif)
         $bt = [TimeSpan]::FromSeconds(-[Math]::Max(0.0, $pos - $v.Line.T))
@@ -4874,12 +4958,19 @@ function Process-Queue {
 
 # Pop-up memanjang untuk menampilkan isi pesan lengkap saat di-hover
 $MAX_ISLAND_H = 440
-function Set-NotifExpanded($on) {
-    foreach ($t in $nTitle, $nBody) {
-        $t.TextWrapping = if ($on) { 'Wrap' } else { 'NoWrap' }
-    }
+$notifWrapTimer = New-Object System.Windows.Threading.DispatcherTimer
+$notifWrapTimer.Interval = Ms 440
+$notifWrapTimer.Add_Tick({ $notifWrapTimer.Stop(); if (-not $script:notifOpen) { Set-NotifWrap $false } })
+function Set-NotifWrap($on) {
+    foreach ($t in $nTitle, $nBody) { $t.TextWrapping = if ($on) { 'Wrap' } else { 'NoWrap' } }
     $nTitle.MaxHeight = if ($on) { 40 } else { [double]::PositiveInfinity }
     $nBody.MaxHeight = if ($on) { 300 } else { [double]::PositiveInfinity }
+}
+function Set-NotifExpanded($on) {
+    $wasOpen = [bool]$script:notifOpen
+    $script:notifOpen = [bool]$on
+    $notifWrapTimer.Stop()
+    if ($on -or -not $wasOpen -or $script:mode -ne 'notif') { Set-NotifWrap ([bool]$on) } else { $notifWrapTimer.Start() }
     $h = $NOTIF_H
     if ($on) {
         $v = $views['NotifView']
@@ -4891,17 +4982,24 @@ function Set-NotifExpanded($on) {
 }
 
 $notifSwapTimer = New-Object System.Windows.Threading.DispatcherTimer
-$notifSwapTimer.Interval = Ms 170
+$notifSwapTimer.Interval = Ms 105
 $notifSwapTimer.Add_Tick({
     $notifSwapTimer.Stop()
     $n = $script:pendingNotif; $script:pendingNotif = $null
     if ($n -and $script:mode -eq 'notif') { Show-Notif $n -NoSwap }
 })
+# Warna aksen sebagai warna teks: dicampur putih secukupnya kalau terlalu gelap untuk dibaca di latar gelap
+function Readable-Color($c) {
+    $l = (0.2126 * $c.R + 0.7152 * $c.G + 0.0722 * $c.B) / 255
+    if ($l -ge 0.5) { return $c }
+    $k = (0.5 - $l) / (1 - $l)
+    Rgb ($c.R + (255 - $c.R) * $k) ($c.G + (255 - $c.G) * $k) ($c.B + (255 - $c.B) * $k)
+}
 function Show-Notif($n, [switch]$NoSwap) {
     if (-not $NoSwap -and $script:mode -eq 'notif' -and $views['NotifView'].Opacity -gt 0.3) {
         $script:pendingNotif = $n
         $dismissTimer.Stop()
-        Animate $views['NotifView'] ([System.Windows.UIElement]::OpacityProperty) 0 160
+        Animate $views['NotifView'] ([System.Windows.UIElement]::OpacityProperty) 0 100
         $notifSwapTimer.Stop(); $notifSwapTimer.Start()
         return
     }
@@ -4912,7 +5010,7 @@ function Show-Notif($n, [switch]$NoSwap) {
     Set-Theme $n.Accent
     $nIconHost.Child = New-Icon $n 34 17
     $nAppName.Text = $n.App
-    $nAppName.Foreground = New-Object System.Windows.Media.SolidColorBrush($n.Accent)
+    $nAppName.Foreground = New-Object System.Windows.Media.SolidColorBrush((Readable-Color $n.Accent))
     $nTitle.Text = $n.Title
     $nBody.Text = $n.Body
     $nApp.Text = $n.Time.ToString('HH:mm')
@@ -4963,7 +5061,7 @@ function New-ListHeader {
     $lbl = New-Object System.Windows.Controls.TextBlock
     $total = @($script:recent).Count
     $lbl.Text = if ($total -gt $MAX_ITEMS) { T "Notifikasi ($MAX_ITEMS dari $total)" "Notifications ($MAX_ITEMS of $total)" } else { T 'Notifikasi' 'Notifications' }
-    $lbl.Foreground = Brush '#8E8E93'; $lbl.FontSize = 11; $lbl.FontWeight = 'SemiBold'
+    $lbl.Foreground = Brush '#A9A9AF'; $lbl.FontSize = 11; $lbl.FontWeight = 'SemiBold'
     $lbl.VerticalAlignment = 'Center'
     [void]$hg.Children.Add($lbl)
     $btn = New-Object System.Windows.Controls.TextBlock
@@ -5735,6 +5833,8 @@ function Get-MusicCard {
 }
 
 function Show-List([switch]$Refresh) {
+    if ($Refresh -and $script:mode -eq 'list' -and $menu -and $menu.IsOpen) { $script:listRefreshPending = $true; return }
+    $script:listRefreshPending = $false
     $script:mode = 'list'
     if (-not $Refresh) { $script:volumeMode = $false }
     $listPanel.Children.Clear()
@@ -5754,6 +5854,7 @@ function Show-List([switch]$Refresh) {
     }
     $script:lyricsPage = $null
     $script:listClockText = $null
+    $script:openBody = $null
     if ($script:clock) { [void]$listPanel.Children.Add((New-ClockRow)) }
     if ($script:listPage -eq 'music') {
         Set-Theme $script:media.Accent
@@ -5773,7 +5874,7 @@ function Show-List([switch]$Refresh) {
     } elseif ($items.Count -eq 0) {
         $t = New-Object System.Windows.Controls.TextBlock
         $t.Text = T 'Tidak ada notifikasi' 'No notifications'
-        $t.Foreground = Brush '#A1A1A6'; $t.FontSize = 13
+        $t.Foreground = Brush '#B9B9BF'; $t.FontSize = 13
         $t.HorizontalAlignment = 'Center'; $t.Margin = '0,6,0,6'
         [void]$listPanel.Children.Add($t)
     } else {
@@ -5803,10 +5904,11 @@ function Show-List([switch]$Refresh) {
             $t1 = New-Object System.Windows.Controls.TextBlock
             $t1.Text = $n.Title; $t1.Foreground = Brush '#FFFFFF'; $t1.FontSize = 13; $t1.FontWeight = 'SemiBold'; $t1.TextTrimming = 'CharacterEllipsis'
             $t2 = New-Object System.Windows.Controls.TextBlock
-            $t2.Text = $n.Body; $t2.Foreground = Brush '#A1A1A6'; $t2.FontSize = 12; $t2.TextTrimming = 'CharacterEllipsis'
+            $t2.Text = $n.Body; $t2.Foreground = Brush '#B9B9BF'; $t2.FontSize = 12; $t2.TextTrimming = 'CharacterEllipsis'
             if ($isOpen) {
                 $t1.TextWrapping = 'Wrap'; $t1.MaxHeight = 40
                 $t2.TextWrapping = 'Wrap'; $t2.MaxHeight = 220; $t2.Margin = '0,2,0,0'
+                $script:openBody = $t2
             }
             [void]$sp.Children.Add($t1); [void]$sp.Children.Add($t2)
             [void]$g.Children.Add($sp)
@@ -5816,7 +5918,7 @@ function Show-List([switch]$Refresh) {
             $right.VerticalAlignment = $vAlign
             [System.Windows.Controls.Grid]::SetColumn($right, 2)
             $tt = New-Object System.Windows.Controls.TextBlock
-            $tt.Text = $n.Time.ToString('HH:mm'); $tt.Foreground = Brush '#8E8E93'; $tt.FontSize = 11
+            $tt.Text = $n.Time.ToString('HH:mm'); $tt.Foreground = Brush '#A9A9AF'; $tt.FontSize = 11
             $tt.VerticalAlignment = 'Center'; $tt.HorizontalAlignment = 'Right'
             [void]$right.Children.Add($tt)
             $btns = New-Object System.Windows.Controls.StackPanel
@@ -5829,7 +5931,8 @@ function Show-List([switch]$Refresh) {
             $xb.Add_MouseLeftButtonUp({
                 param($s, $e)
                 $e.Handled = $true
-                if (-not $expanded.Remove([uint32]$s.Tag)) { [void]$expanded.Add([uint32]$s.Tag) }
+                $id = [uint32]$s.Tag
+                if (-not $expanded.Remove($id)) { $expanded.Clear(); [void]$expanded.Add($id) }
                 Show-List -Refresh
             })
             [void]$btns.Children.Add($xb)
@@ -5864,6 +5967,12 @@ function Show-List([switch]$Refresh) {
     # Halaman lirik disiapkan di latar dari halaman mana pun (notifikasi atau musik), siap sebelum digeser ke sana
     if ($script:listPage -ne 'lyrics' -and $pages -contains 'lyrics') { $lyricsPrebuildTimer.Stop(); $lyricsPrebuildTimer.Start() }
     $listPanel.Measure((New-Object System.Windows.Size(($WIDE_W - 2), [double]::PositiveInfinity)))
+    # Lebih tinggi dari island maksimum: isi pesan yang terbuka dipendekkan, supaya baris bawah dan roda gigi tetap terlihat
+    $over = [Math]::Ceiling($listPanel.DesiredSize.Height) + 2 - $MAX_ISLAND_H
+    if ($over -gt 0 -and $script:openBody) {
+        $script:openBody.MaxHeight = [Math]::Max(34.0, $script:openBody.DesiredSize.Height - $over - 2)
+        $listPanel.Measure((New-Object System.Windows.Size(($WIDE_W - 2), [double]::PositiveInfinity)))
+    }
     $h = [Math]::Min($MAX_ISLAND_H, [Math]::Max(56, [Math]::Ceiling($listPanel.DesiredSize.Height) + 2))
     Resize-Island $WIDE_W $h 24
     Set-IslandVisible $true
@@ -5895,23 +6004,50 @@ function End-Activity {
 }
 
 # Pemberitahuan lama di island tidak menimpa notifikasi / kartu yang sedang dibuka
-function Can-ShowActivity {
-    -not $script:fullscreen -and -not $script:exiting -and ($script:mode -eq 'idle' -or $script:mode -eq 'activity')
+# -Minor: pil kecil yang mengalah pada pil penting yang sedang tampil (alarm timer/Pomodoro, unduhan update)
+function Can-ShowActivity([switch]$Minor) {
+    if ($script:fullscreen -or $script:exiting) { return $false }
+    if ($script:mode -eq 'idle') { return $true }
+    if ($script:mode -ne 'activity') { return $false }
+    -not ($Minor -and $script:activity -and $script:activity.Protect)
 }
 
+$script:actOut = New-Object System.Collections.ArrayList
+$actOutTimer = New-Object System.Windows.Threading.DispatcherTimer
+$actOutTimer.Interval = Ms 160
+$actOutTimer.Add_Tick({
+    $actOutTimer.Stop()
+    $av = $views['ActivityView']
+    foreach ($el in @($script:actOut)) { if ($av.Children.Contains($el)) { $av.Children.Remove($el) } }
+    $script:actOut.Clear()
+})
 function Show-Activity($kind, $content, $w, $h, $accent, $ms, $click = $null) {
-    $same = $script:mode -eq 'activity' -and $script:activity -and $script:activity.Kind -eq $kind
+    $wasShown = $script:mode -eq 'activity' -and $script:activity -and $views['ActivityView'].Opacity -gt 0.5
     $dismissTimer.Stop(); $closeTimer.Stop()
     $script:mode = 'activity'
-    $script:activity = @{ Kind = $kind; Click = $click }
+    # Pil penting (alarm, pemberitahuan panjang) tidak ditimpa pil kecil (volume, Caps Lock, salin, dll.)
+    $script:activity = @{ Kind = $kind; Click = $click; Protect = ($kind -eq 'timerdone' -or $ms -ge 10000) }
     $island.RenderTransform = [System.Windows.Media.Transform]::Identity
     Set-Theme $accent
     $av = $views['ActivityView']
-    $av.Children.Clear()
-    [void]$av.Children.Add($content)
+    if ($wasShown) {
+        foreach ($old in @($av.Children)) {
+            if ($script:actOut.Contains($old)) { continue }
+            [void]$script:actOut.Add($old)
+            Animate $old ([System.Windows.UIElement]::OpacityProperty) 0 120
+        }
+        $content.Opacity = 0
+        [void]$av.Children.Add($content)
+        Animate $content ([System.Windows.UIElement]::OpacityProperty) 1 200 60
+        $actOutTimer.Stop(); $actOutTimer.Start()
+    } else {
+        $actOutTimer.Stop(); $script:actOut.Clear()
+        $av.Children.Clear()
+        [void]$av.Children.Add($content)
+    }
     Resize-Island $w $h ([Math]::Min(24.0, $h / 2))
     Set-IslandVisible $true
-    if ($same) { Show-View 'ActivityView' } else { Show-View 'ActivityView' -Replay }
+    if ($wasShown) { Show-View 'ActivityView' } else { Show-View 'ActivityView' -Replay }
     $activityTimer.Stop(); $activityTimer.Interval = Ms $ms
     if (-not $script:hovering) { $activityTimer.Start() }
 }
@@ -5959,7 +6095,7 @@ function Show-Info($text, $ms = 2800) {
 # Pil berisi ikon | bar | persen. Saat tombol volume ditahan, pil yang sama diperbarui (tidak dibangun ulang).
 $script:osdUI = $null
 function Show-LevelOsd($kind, $glyph, $frac, $text) {
-    if (-not (Can-ShowActivity)) { return }
+    if (-not (Can-ShowActivity -Minor)) { return }
     $ui = $script:osdUI
     if (-not ($script:mode -eq 'activity' -and $script:activity.Kind -eq $kind -and $ui)) {
         $g = New-Columns 'Auto', '*', 'Auto'
@@ -6116,7 +6252,7 @@ function Check-AudioDevice {
 }
 
 function Show-Headset($name, [int]$battery) {
-    if (-not (Can-ShowActivity)) { return }
+    if (-not (Can-ShowActivity -Minor)) { return }
     $g = New-Columns 'Auto', '*', 'Auto'
     $g.Margin = '10,0,14,0'
     $ic = New-Object System.Windows.Controls.Border
@@ -6128,7 +6264,7 @@ function Show-Headset($name, [int]$battery) {
     $sp = New-Object System.Windows.Controls.StackPanel
     $sp.Margin = '11,0,10,0'; $sp.VerticalAlignment = 'Center'
     [void]$sp.Children.Add((New-Label $name 13 '#FFFFFF' 'SemiBold'))
-    [void]$sp.Children.Add((New-Label (T 'Tersambung' 'Connected') 11 '#A1A1A6'))
+    [void]$sp.Children.Add((New-Label (T 'Tersambung' 'Connected') 11 '#B9B9BF'))
     Add-Cell $g $sp 1
     $right = New-Object System.Windows.Controls.StackPanel
     $right.Orientation = 'Horizontal'; $right.VerticalAlignment = 'Center'
@@ -6227,7 +6363,7 @@ function Toggle-MicMute {
     if (-not (Set-MicMuted $want)) { Log 'mic mute: gagal'; return }
     $script:micMuted = $null
     Update-MicMuted
-    if (-not (Can-ShowActivity)) { return }
+    if (-not (Can-ShowActivity -Minor)) { return }
     $g = New-Columns 'Auto', '*'
     $g.Margin = '13,0,14,0'
     $color = if ($want) { Rgb 255 69 58 } else { Rgb 255 159 10 }
@@ -6240,7 +6376,7 @@ function Toggle-MicMute {
 
 # ---------- Caps Lock ----------
 function Show-CapsPill($on) {
-    if (-not $script:settings.CapsLock -or -not (Can-ShowActivity)) { return }
+    if (-not $script:settings.CapsLock -or -not (Can-ShowActivity -Minor)) { return }
     $g = New-Columns 'Auto', '*'
     $g.Margin = '11,0,14,0'
     $box = New-Object System.Windows.Controls.Border
@@ -6272,7 +6408,7 @@ function On-ClipboardChange {
     $clipTimer.Stop(); $clipTimer.Start()
 }
 function Show-ClipActivity {
-    if (-not (Can-ShowActivity) -or [ClipWatcher]::Private()) { return }
+    if (-not (Can-ShowActivity -Minor) -or [ClipWatcher]::Private()) { return }
     $cb = [System.Windows.Clipboard]
     try { $img = $cb::ContainsImage(); $files = $cb::ContainsFileDropList(); $text = $cb::ContainsText() }
     catch {
@@ -6300,6 +6436,7 @@ function Show-ClipActivity {
     Show-CopyPill $sub ('text|' + $one)
 }
 function Show-CopyPill($sub, $key) {
+    if (-not (Can-ShowActivity -Minor)) { return }
     # Isi yang sama disalin lagi dalam 3 detik (mis. Ctrl+C dua kali): tidak diulang
     if ($key -eq $script:clipLast -and ((Get-Date) - $script:clipLastAt).TotalSeconds -lt 3) { return }
     $script:clipLast = $key; $script:clipLastAt = Get-Date
@@ -6308,7 +6445,7 @@ function Show-CopyPill($sub, $key) {
     Add-Cell $g (New-Glyph $GLYPH_COPY 12 '#F2FFFFFF') 0
     $l = New-Label (T 'Disalin' 'Copied') 12 '#FFFFFF' 'SemiBold'; $l.Margin = '9,0,8,0'
     Add-Cell $g $l 1
-    Add-Cell $g (New-Label $sub 11.5 '#A1A1A6') 2
+    Add-Cell $g (New-Label $sub 11.5 '#B9B9BF') 2
     Show-Activity 'copy' $g 280 34 (Rgb 110 110 118) 1600
 }
 # Thumbnail kecil dari gambar di clipboard (PNG kalau ada: didekode langsung ke ukuran kecil)
@@ -6332,6 +6469,7 @@ function Get-ClipThumb {
     $wb
 }
 function Show-ShotPill {
+    if (-not (Can-ShowActivity -Minor)) { return }
     $thumb = Get-ClipThumb
     if (-not $thumb) { return }
     $key = 'img|' + $thumb.PixelWidth + 'x' + $thumb.PixelHeight + '|' + [ClipWatcher]::OwnerProcess()
@@ -6351,7 +6489,7 @@ function Show-ShotPill {
     $sp = New-Object System.Windows.Controls.StackPanel
     $sp.Margin = '11,0,8,0'; $sp.VerticalAlignment = 'Center'
     [void]$sp.Children.Add((New-Label $title 12.5 '#FFFFFF' 'SemiBold'))
-    [void]$sp.Children.Add((New-Label (T 'Tersalin ke clipboard' 'Copied to the clipboard') 11 '#A1A1A6'))
+    [void]$sp.Children.Add((New-Label (T 'Tersalin ke clipboard' 'Copied to the clipboard') 11 '#B9B9BF'))
     Add-Cell $g $sp 1
     $btns = New-Object System.Windows.Controls.StackPanel
     $btns.Orientation = 'Horizontal'; $btns.VerticalAlignment = 'Center'
@@ -6536,8 +6674,6 @@ function Update-Bubble {
     $w = if ($show) { 64 } else { 0 }
     Animate $bubble ([System.Windows.FrameworkElement]::WidthProperty) $w 320
     Animate $bubble ([System.Windows.UIElement]::OpacityProperty) $(if ($show) { 1 } else { 0 }) $(if ($show) { 260 } else { 160 })
-    $ma = New-Object System.Windows.Media.Animation.ThicknessAnimation((New-Object System.Windows.Thickness($(if ($show) { 6 } else { 0 }), 0, 0, 0)), (New-Object System.Windows.Duration (Ms 320)))
-    $bubble.BeginAnimation([System.Windows.FrameworkElement]::MarginProperty, $ma)
 }
 
 # Teks waktu diperbarui tiap pergantian detik (mini island, gelembung, baris di daftar)
@@ -6582,7 +6718,7 @@ function Show-ClockAlert($title, $sub, $color, $ms) {
     $sp = New-Object System.Windows.Controls.StackPanel
     $sp.Margin = '12,0,0,0'; $sp.VerticalAlignment = 'Center'
     [void]$sp.Children.Add((New-Label $title 13 '#FFFFFF' 'SemiBold'))
-    [void]$sp.Children.Add((New-Label $sub 11 '#A1A1A6'))
+    [void]$sp.Children.Add((New-Label $sub 11 '#B9B9BF'))
     Add-Cell $g $sp 1
     # Ikon berdenyut pelan selama pemberitahuan tampil
     $pulse = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, 0.35, (New-Object System.Windows.Duration (Ms 650)))
@@ -6762,6 +6898,15 @@ function Remove-IslandItem($id) {
 # Tampil sekali setelah island diperbarui (pop-up, lalu tetap di daftar notifikasi sampai dihapus), dan lewat
 # menu "Yang baru di versi ini". Terbaru dulu; tiap versi berisi poin singkat dalam dua bahasa.
 $CHANGELOG = @(
+    @{ V = '1.4.6'
+        Id = @('Daftar notifikasi tidak lagi terpotong (roda gigi selalu terlihat), satu pesan terbuka sekaligus',
+            'Teks abu-abu & menu kaca lebih mudah dibaca di atas jendela terang; alarm timer tidak tertimpa pil volume/Caps Lock',
+            'Animasi lebih sigap: menutup lebih cepat, tidak memantul saat mengecil, pil berganti dengan crossfade; ikut pengaturan Windows "Animation effects"',
+            'Lirik yang sangat panjang digeser pelan (tidak mengecil sampai tak terbaca); taskbar di atas layar tidak tertutup')
+        En = @('The notification list is no longer cut off (the gear is always visible); one message expanded at a time',
+            'Grey text and the glass menu are easier to read over bright windows; timer alarms are not replaced by volume/Caps Lock pills',
+            'Snappier motion: faster closing, no bounce when shrinking, pills crossfade; follows the Windows "Animation effects" setting',
+            'Very long lyric lines pan slowly instead of shrinking until unreadable; a taskbar at the top of the screen is no longer covered') }
     @{ V = '1.4.5'
         Id = @('Tema liquid glass island dibuat lebih bening')
         En = @('The liquid glass island theme is clearer') }
@@ -7606,7 +7751,13 @@ function New-GlassBackdrop($visual) {
     $fx.Radius = $GLASS_BLUR; $fx.RenderingBias = 'Performance'; $fx.KernelType = 'Gaussian'
     $img.Effect = $fx
     [void]$cv.Children.Add($img)
-    foreach ($fill in @((New-GradBrush $GLASS_TINT[0] $GLASS_TINT[1]), (New-GradBrush $GLASS_SHINE (Rgb 255 255 255 0) 0.5))) {
+    # Latar terang -> tint lebih pekat, supaya teks putih menu tetap terbaca (latar gelap tetap bening)
+    $L = 0.0; try { $L = [IslandBackdrop]::MaxLuma($shot) } catch {}
+    $k = if ($L -gt 100) { ($L - 100) / ($L - 16) } else { 0 }
+    $k = [Math]::Max($GLASS_TINT[0].A / 255.0, [Math]::Min(0.88, $k))
+    $t0 = $GLASS_TINT[0]; $a0 = [int]($k * 255); $a1 = [Math]::Min(255, $a0 + 30)
+    $tint = New-GradBrush (Rgb $t0.R $t0.G $t0.B $a0) (Rgb $t0.R $t0.G $t0.B $a1)
+    foreach ($fill in @($tint, (New-GradBrush $GLASS_SHINE (Rgb 255 255 255 0) 0.5))) {
         $r = New-Object System.Windows.Shapes.Rectangle
         $r.Width = $w; $r.Height = $h; $r.Fill = $fill
         [void]$cv.Children.Add($r)
@@ -7715,6 +7866,10 @@ $menu.Add_Opened({
 })
 $menu.Add_Closed({
     $menuWatch.Stop(); $menuCloseTimer.Stop()
+    if ($script:listRefreshPending) {
+        $script:listRefreshPending = $false
+        if ($script:mode -eq 'list') { [void]$window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Background, [Action]{ try { Show-List -Refresh } catch { Log "list refresh: $_" } }) }
+    }
     # Siap tampil normal lagi saat dibuka berikutnya
     foreach ($el in $script:menuFading) {
         $el.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null); $el.Opacity = 1
