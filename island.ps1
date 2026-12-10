@@ -9,7 +9,7 @@ try { if ((Get-Item $logFile -ErrorAction Stop).Length -gt 512KB) { Remove-Item 
 function Log($msg) { try { Add-Content -Path $logFile -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $msg) } catch {} }
 
 # Versi ini dibandingkan dengan file VERSION di GitHub untuk cek update
-$APP_VERSION = '1.4.6'
+$APP_VERSION = '1.4.7'
 $REPO_URL = 'https://github.com/nkzwsn/mini-island-windows'
 
 # Pengaturan yang diingat antar-restart (diatur lewat menu klik kanan)
@@ -1300,8 +1300,7 @@ $xaml = @'
          geseran dan opacity-nya mengikuti island, jadi ikut menghilang saat island memudar. -->
     <Grid x:Name="GlowWrap" VerticalAlignment="Top" IsHitTestVisible="False">
     <Border x:Name="Glow" VerticalAlignment="Top" IsHitTestVisible="False" Background="#00000000"
-            Width="{Binding ActualWidth, ElementName=Island}" Height="{Binding ActualHeight, ElementName=Island}"
-            CornerRadius="{Binding CornerRadius, ElementName=Island}" Opacity="{Binding Opacity, ElementName=Island}"
+            Width="120" Height="30" CornerRadius="15" Opacity="{Binding Opacity, ElementName=Island}"
             RenderTransform="{Binding RenderTransform, ElementName=Island}">
       <Border.Effect><BlurEffect Radius="16" RenderingBias="Performance"/></Border.Effect>
       <!-- Hasil blur disimpan sebagai bitmap: jendela transparan digambar ulang seluruhnya tiap ada animasi
@@ -1387,10 +1386,92 @@ function Ms($n) { [TimeSpan]::FromMilliseconds($n) }
 
 # Animasi dasar island. Dibuat di C#: tiap transisi memulai belasan animasi, dan menyusunnya langkah demi
 # langkah di PowerShell (~1 ms per animasi) menunda frame pertama transisi.
-Add-IslandType -Refs $WPF_REFS @'
+Add-Type -AssemblyName UIAutomationProvider, UIAutomationTypes
+Add-IslandType -Refs ($WPF_REFS + @([System.Windows.Automation.Provider.IInvokeProvider].Assembly.Location, [System.Windows.Automation.AutomationElementIdentifiers].Assembly.Location)) @'
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
+// Ukuran island bergerak seperti pegas (posisi + kecepatan disimpan): kalau tujuan berubah di tengah jalan
+// (kursor keluar-masuk cepat, notifikasi datang saat island membesar), gerakannya berbelok mulus dari
+// kecepatan sekarang, tidak mulai dari awal. Berjalan per frame di C# dan berhenti sendiri saat sudah diam.
+public static class IslandSpring {
+    static FrameworkElement el;
+    static bool hooked;
+    static double x, y, vx, vy, tx, ty, kx, cx, ky, cy, last, lastApply;
+    static readonly Stopwatch clock = Stopwatch.StartNew();
+    // Jeda minimum antar perubahan ukuran (detik): mengikuti batas fps animasi (hemat daya)
+    public static double FrameTime = 0;
+    public static bool Running { get { return hooked; } }
+    // response: lama satu ayunan (detik); damping 1 = berhenti tanpa memantul, < 1 = sedikit memantul
+    public static void To(FrameworkElement e, double w, double h, double response, double dampW, double dampH, bool instant) {
+        if (el != e) { Stop(); el = e; }
+        if (!hooked) { x = e.ActualWidth; y = e.ActualHeight; vx = 0; vy = 0; }
+        // Sisa animasi lama dilepas; nilai sekarang dipasang langsung supaya tidak ada frame yang meloncat
+        e.BeginAnimation(FrameworkElement.WidthProperty, null);
+        e.BeginAnimation(FrameworkElement.HeightProperty, null);
+        tx = w; ty = h;
+        if (instant || !(x > 0) || !(y > 0)) {
+            Stop(); x = w; y = h; vx = 0; vy = 0;
+            e.Width = w; e.Height = h;
+            return;
+        }
+        e.Width = x; e.Height = y;
+        double k = Math.Pow(2 * Math.PI / Math.Max(0.05, response), 2);
+        kx = k; ky = k;
+        cx = 2 * dampW * Math.Sqrt(k); cy = 2 * dampH * Math.Sqrt(k);
+        if (!hooked) { last = clock.Elapsed.TotalSeconds; lastApply = 0; CompositionTarget.Rendering += Tick; hooked = true; }
+    }
+    public static void Stop() { if (hooked) { CompositionTarget.Rendering -= Tick; hooked = false; } }
+    static void Tick(object s, EventArgs a) {
+        double now = clock.Elapsed.TotalSeconds;
+        double dt = Math.Min(now - last, 1.0 / 30); last = now;
+        if (dt <= 0) return;
+        int n = Math.Max(1, (int)Math.Ceiling(dt / 0.004));
+        double h = dt / n;
+        for (int i = 0; i < n; i++) {
+            vx += (-kx * (x - tx) - cx * vx) * h; x += vx * h;
+            vy += (-ky * (y - ty) - cy * vy) * h; y += vy * h;
+        }
+        bool done = Math.Abs(x - tx) < 0.25 && Math.Abs(vx) < 4 && Math.Abs(y - ty) < 0.25 && Math.Abs(vy) < 4;
+        if (done) { x = tx; y = ty; vx = 0; vy = 0; Stop(); }
+        else if (now - lastApply < FrameTime * 0.9) return;
+        lastApply = now;
+        el.Width = Math.Max(1, x); el.Height = Math.Max(1, y);
+    }
+}
+// Tombol ikon island yang dikenali Narator / pembaca layar sebagai tombol (nama dari tooltip) dan bisa
+// ditekan lewat UI Automation (memicu klik yang sama dengan mouse)
+public class IslandButton : Border {
+    protected override AutomationPeer OnCreateAutomationPeer() { return new IslandButtonPeer(this); }
+}
+public class IslandButtonPeer : FrameworkElementAutomationPeer, IInvokeProvider {
+    public IslandButtonPeer(FrameworkElement o) : base(o) { }
+    protected override AutomationControlType GetAutomationControlTypeCore() { return AutomationControlType.Button; }
+    protected override string GetClassNameCore() { return "IslandButton"; }
+    protected override bool IsControlElementCore() { return true; }
+    protected override bool IsContentElementCore() { return true; }
+    protected override List<AutomationPeer> GetChildrenCore() { return null; }
+    protected override string GetNameCore() {
+        string n = base.GetNameCore();
+        if (!string.IsNullOrEmpty(n)) return n;
+        var t = ((FrameworkElement)Owner).ToolTip as string;
+        return t ?? "";
+    }
+    public override object GetPattern(PatternInterface p) { return p == PatternInterface.Invoke ? this : base.GetPattern(p); }
+    public void Invoke() {
+        var o = (UIElement)Owner;
+        var e = new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left);
+        e.RoutedEvent = UIElement.MouseLeftButtonUpEvent;
+        o.RaiseEvent(e);
+    }
+}
 public static class IslandAnim {
     // Windows "Show animations" dimatikan: gerakan langsung ke posisi akhir, hanya fade singkat yang tersisa
     public static bool Reduced;
@@ -1451,12 +1532,19 @@ function Resize-Island($w, $h, $radius, [switch]$Smooth, $Ms = 0) {
     $w0 = $island.ActualWidth; $h0 = $island.ActualHeight
     [IslandShape]::Target($w0, $h0, $island.CornerRadius.TopLeft, [double]$w, [double]$h, [double]$radius)
     if ([Math]::Abs($w - $w0) -lt 0.5 -and [Math]::Abs($h - $h0) -lt 0.5) { Set-IslandShape }
-    $ms = if ($Ms -gt 0) { $Ms } elseif ($Smooth) { 320 } else { 420 }
+    # Pegas: lama ayunan (detik). Memantul sedikit hanya saat membesar; mengecil berhenti mulus di ukurannya.
+    $resp = if ($Ms -gt 0) { $Ms / 1000.0 * 0.8 } elseif ($Smooth) { 0.28 } else { 0.34 }
+    $dw = if ($Smooth -or $w -le $w0) { 1.0 } else { 0.74 }
+    $dh = if ($Smooth -or $h -le $h0) { 1.0 } else { 0.74 }
+    $ms = [int]($resp * 1600)
     $script:islandTarget = @{ W = [double]$w; H = [double]$h; Ms = $ms }
     Request-FitView
-    # Pantulan hanya saat membesar; mengecil berhenti mulus di ukurannya (tidak menukik di bawah target)
-    Animate $island ([System.Windows.FrameworkElement]::WidthProperty) $w $ms 0 $null ((-not $Smooth) -and $w -gt $w0)
-    Animate $island ([System.Windows.FrameworkElement]::HeightProperty) $h $ms 0 $null ((-not $Smooth) -and $h -gt $h0)
+    [IslandSpring]::FrameTime = 1.0 / [Math]::Max(30, $ANIM_FPS)
+    [IslandSpring]::To($island, [double]$w, [double]$h, $resp, $dw, $dh, [IslandAnim]::Reduced)
+    # Cahaya album langsung berukuran tujuan dan hanya diskalakan mengikuti island (lihat IslandShape): hasil
+    # blur-nya tetap tersimpan, tidak di-blur ulang tiap frame selama island berubah ukuran
+    $glow.Width = [double]$w; $glow.Height = [double]$h; $glow.CornerRadius = New-Object System.Windows.CornerRadius([double]$radius)
+    Set-IslandShape
 }
 
 # Kotak tampilan aktif langsung diberi ukuran akhir island. Isi ditata sekali; selama island beranimasi
@@ -2467,9 +2555,10 @@ function Set-EqStyle($style) {
 }
 
 function New-MediaButton($glyph, $cmd, $size) {
-    $b = New-Object System.Windows.Controls.Border
+    $b = New-Object IslandButton
     $b.Width = 28; $b.Height = 28; $b.CornerRadius = New-Object System.Windows.CornerRadius(14)
     $b.Background = Brush '#00FFFFFF'; $b.Cursor = 'Hand'; $b.Tag = $cmd
+    $b.ToolTip = switch ($cmd) { 'prev' { T 'Lagu sebelumnya' 'Previous' } 'next' { T 'Lagu berikutnya' 'Next' } default { T 'Putar / jeda' 'Play / pause' } }
     $t = New-Object System.Windows.Controls.TextBlock
     $t.Text = $glyph; $t.FontFamily = 'Segoe Fluent Icons, Segoe MDL2 Assets'; $t.FontSize = $size
     $t.Foreground = Brush '#FFFFFF'; $t.HorizontalAlignment = 'Center'; $t.VerticalAlignment = 'Center'
@@ -5015,6 +5104,14 @@ function Show-Notif($n, [switch]$NoSwap) {
     $nBody.Text = $n.Body
     $nApp.Text = $n.Time.ToString('HH:mm')
     $nApp.ToolTip = $n.App
+    try {
+        if ([System.Windows.Automation.Peers.AutomationPeer]::ListenerExists([System.Windows.Automation.Peers.AutomationEvents]::LiveRegionChanged)) {
+            [System.Windows.Automation.AutomationProperties]::SetName($nTitle, "$($n.App): $($n.Title). $($n.Body)")
+            [System.Windows.Automation.AutomationProperties]::SetLiveSetting($nTitle, [System.Windows.Automation.AutomationLiveSetting]::Polite)
+            $peer = [System.Windows.Automation.Peers.UIElementAutomationPeer]::CreatePeerForElement($nTitle)
+            if ($peer) { $peer.RaiseAutomationEvent([System.Windows.Automation.Peers.AutomationEvents]::LiveRegionChanged) }
+        }
+    } catch {}
     Set-NotifExpanded ([bool]$script:hovering)
     Set-IslandVisible $true
     Show-View 'NotifView' -Replay
@@ -5067,11 +5164,12 @@ function New-ListHeader {
     $btn = New-Object System.Windows.Controls.TextBlock
     $btn.FontSize = 11; $btn.FontWeight = 'SemiBold'; $btn.Cursor = 'Hand'
     $btn.HorizontalAlignment = 'Right'; $btn.VerticalAlignment = 'Center'
+    $btn.Padding = '8,5'; $btn.Margin = '0,-5,-8,-5'; $btn.Background = Brush '#01000000'
     # Langsung menghapus semua (tanpa klik kedua); teksnya menerang halus saat disentuh
     $btn.Text = T 'Hapus semua' 'Clear all'
-    $btn.Foreground = New-Object System.Windows.Media.SolidColorBrush((Rgb 161 161 166))
+    $btn.Foreground = New-Object System.Windows.Media.SolidColorBrush((Rgb 185 185 191))
     $btn.Add_MouseEnter({ param($s, $e) Fade-Color $s.Foreground (Rgb 255 255 255) })
-    $btn.Add_MouseLeave({ param($s, $e) Fade-Color $s.Foreground (Rgb 161 161 166) })
+    $btn.Add_MouseLeave({ param($s, $e) Fade-Color $s.Foreground (Rgb 185 185 191) })
     $btn.Add_MouseLeftButtonUp({
         param($s, $e)
         $e.Handled = $true
@@ -5088,7 +5186,7 @@ $COLLAPSE_GLYPH = [string][char]0xE70E
 $expanded = New-Object 'System.Collections.Generic.HashSet[uint32]'
 
 function New-RoundButton($glyph, $hoverHex, $tip) {
-    $b = New-Object System.Windows.Controls.Border
+    $b = New-Object IslandButton
     $b.Width = 22; $b.Height = 22; $b.CornerRadius = New-Object System.Windows.CornerRadius(11)
     $b.Background = Brush '#33FFFFFF'; $b.ToolTip = $tip; $b.VerticalAlignment = 'Center'
     $b.Resources['HoverHex'] = $hoverHex
@@ -5197,19 +5295,22 @@ function Fade-Color($brush, $color, $ms = 180) {
 # berputar pelan 60 derajat.
 $GLYPH_GEAR = [string][char]0xE713
 function New-SettingsButton {
-    $b = New-Object System.Windows.Controls.Grid
-    $b.Width = 22; $b.Height = 18; $b.HorizontalAlignment = 'Right'; $b.VerticalAlignment = 'Center'; $b.Margin = '0,0,2,0'
+    $b = New-Object IslandButton
+    $b.Width = 30; $b.Height = 26; $b.HorizontalAlignment = 'Right'; $b.VerticalAlignment = 'Center'; $b.Margin = '0,-4,-2,-4'
     $b.Cursor = 'Hand'; $b.Background = Brush '#01000000'; $b.ToolTip = T 'Pengaturan' 'Settings'
+    $inner = New-Object System.Windows.Controls.Grid
+    $inner.Width = 22; $inner.Height = 18; $inner.HorizontalAlignment = 'Center'; $inner.VerticalAlignment = 'Center'
+    $b.Child = $inner
     $bg = New-Object System.Windows.Controls.Border
     $bg.CornerRadius = New-Object System.Windows.CornerRadius(9); $bg.Background = Brush '#2EFFFFFF'; $bg.Opacity = 0
-    [void]$b.Children.Add($bg)
+    [void]$inner.Children.Add($bg)
     $t = New-Object System.Windows.Controls.TextBlock
     $t.Text = $GLYPH_GEAR; $t.FontFamily = 'Segoe Fluent Icons, Segoe MDL2 Assets'; $t.FontSize = 11
     $t.HorizontalAlignment = 'Center'; $t.VerticalAlignment = 'Center'
-    $t.Foreground = New-Object System.Windows.Media.SolidColorBrush((Rgb 161 161 166))
+    $t.Foreground = New-Object System.Windows.Media.SolidColorBrush((Rgb 185 185 191))
     $rot = New-Object System.Windows.Media.RotateTransform(0)
     $t.RenderTransformOrigin = '0.5,0.5'; $t.RenderTransform = $rot
-    [void]$b.Children.Add($t)
+    [void]$inner.Children.Add($t)
     $b.Tag = @{ Bg = $bg; Rot = $rot; Fg = $t.Foreground }
     $b.Add_MouseEnter({ param($s, $e) Set-GearHover $s $true })
     $b.Add_MouseLeave({ param($s, $e) if (-not ($menu.IsOpen -and [object]::ReferenceEquals($menu.PlacementTarget, $s))) { Set-GearHover $s $false } })
@@ -5219,7 +5320,7 @@ function New-SettingsButton {
 function Set-GearHover($b, $on) {
     Animate60 $b.Tag.Bg ([System.Windows.UIElement]::OpacityProperty) ([double]$b.Tag.Bg.Opacity) $(if ($on) { 1.0 } else { 0.0 }) 180
     Animate60 $b.Tag.Rot ([System.Windows.Media.RotateTransform]::AngleProperty) ([double]$b.Tag.Rot.Angle) $(if ($on) { 60.0 } else { 0.0 }) 420
-    Fade-Color $b.Tag.Fg $(if ($on) { Rgb 255 255 255 } else { Rgb 161 161 166 })
+    Fade-Color $b.Tag.Fg $(if ($on) { Rgb 255 255 255 } else { Rgb 185 185 191 })
 }
 # Menu di bawah tombol, rata kanan dengan tombolnya (kalau di bawah tidak muat: di atasnya)
 $GEAR_PLACEMENT = [System.Windows.Controls.Primitives.CustomPopupPlacementCallback]{
@@ -5253,8 +5354,20 @@ function New-ListFooter {
 }
 function New-PageDots {
     $sp = New-Object System.Windows.Controls.StackPanel
-    $sp.Orientation = 'Horizontal'; $sp.HorizontalAlignment = 'Center'; $sp.VerticalAlignment = 'Center'; $sp.Height = 7
+    $sp.Orientation = 'Horizontal'; $sp.HorizontalAlignment = 'Center'; $sp.VerticalAlignment = 'Center'; $sp.Height = 18
+    $sp.Background = Brush '#01000000'; $sp.Cursor = 'Hand'
     foreach ($p in (Get-ListPages)) { [void]$sp.Children.Add((New-PageDot $p)) }
+    # Titiknya kecil (6-7 px): klik di mana saja pada barisnya memilih titik terdekat
+    $sp.Add_MouseLeftButtonUp({
+        param($s, $e)
+        $x = $e.GetPosition($s).X; $best = $null; $bd = [double]::MaxValue
+        foreach ($d in $s.Children) {
+            if (-not $d.Tag -or $script:dotsLeaving -contains $d) { continue }
+            $c = $d.TranslatePoint((New-Object System.Windows.Point(($d.ActualWidth / 2), 0)), $s).X
+            if ([Math]::Abs($c - $x) -lt $bd) { $bd = [Math]::Abs($c - $x); $best = $d }
+        }
+        if ($best) { $e.Handled = $true; Switch-ListPage $best.Tag }
+    })
     $sp
 }
 
@@ -6898,6 +7011,13 @@ function Remove-IslandItem($id) {
 # Tampil sekali setelah island diperbarui (pop-up, lalu tetap di daftar notifikasi sampai dihapus), dan lewat
 # menu "Yang baru di versi ini". Terbaru dulu; tiap versi berisi poin singkat dalam dua bahasa.
 $CHANGELOG = @(
+    @{ V = '1.4.7'
+        Id = @('Island berubah ukuran seperti pegas: berbelok mulus kalau arah berubah di tengah jalan, memantul sedikit hanya saat membesar',
+            'Cahaya warna album tidak lagi di-blur ulang tiap frame saat island berubah ukuran (lebih ringan)',
+            'Tombol island terbaca Narator, tombol musik punya tooltip, roda gigi / titik halaman / "Hapus semua" lebih mudah diklik')
+        En = @('The island resizes like a spring: it turns smoothly when the direction changes midway and bounces a little only when growing',
+            'The album colour glow is no longer re-blurred every frame while the island resizes (lighter)',
+            'Island buttons are read by Narrator, music buttons have tooltips, and the gear, page dots and "Clear all" are easier to click') }
     @{ V = '1.4.6'
         Id = @('Daftar notifikasi tidak lagi terpotong (roda gigi selalu terlihat), satu pesan terbuka sekaligus',
             'Teks abu-abu & menu kaca lebih mudah dibaca di atas jendela terang; alarm timer tidak tertimpa pil volume/Caps Lock',
@@ -7601,9 +7721,18 @@ public static class IslandShape {
     static UIElement content;
     static bool hasTarget;
     static double w0, h0, r0, w1, h1, r1;
+    static FrameworkElement glow;
+    static ScaleTransform glowScale;
     public static void Attach(Border b, UIElement c) {
         island = b; content = c;
         b.SizeChanged += (s, e) => Apply();
+    }
+    // Cahaya album (berukuran tujuan) diskalakan ke ukuran island sekarang lewat induknya
+    public static void AttachGlow(FrameworkElement wrap, FrameworkElement g) {
+        glow = g;
+        glowScale = new ScaleTransform(1, 1);
+        wrap.RenderTransformOrigin = new Point(0.5, 0);
+        wrap.RenderTransform = glowScale;
     }
     // Perubahan ukuran baru: dari ukuran & radius sekarang ke tujuan
     public static void Target(double fromW, double fromH, double fromR, double toW, double toH, double toR) {
@@ -7623,11 +7752,20 @@ public static class IslandShape {
             if (Math.Abs(island.CornerRadius.TopLeft - r) > 0.01) island.CornerRadius = new CornerRadius(r);
         }
         double ri = Math.Max(0.0, r - 1);
-        content.Clip = new RectangleGeometry(new Rect(0, 0, Math.Max(0.0, W - 2), Math.Max(0.0, H - 2)), ri, ri);
+        var rect = new Rect(0, 0, Math.Max(0.0, W - 2), Math.Max(0.0, H - 2));
+        var clip = content.Clip as RectangleGeometry;
+        if (clip == null || clip.IsFrozen) content.Clip = new RectangleGeometry(rect, ri, ri);
+        else { clip.Rect = rect; clip.RadiusX = ri; clip.RadiusY = ri; }
+        if (glow != null && glowScale != null && glow.Width > 0 && glow.Height > 0) {
+            double sx = W / glow.Width, sy = H / glow.Height;
+            if (Math.Abs(glowScale.ScaleX - sx) > 0.0005) glowScale.ScaleX = sx;
+            if (Math.Abs(glowScale.ScaleY - sy) > 0.0005) glowScale.ScaleY = sy;
+        }
     }
 }
 '@
 [IslandShape]::Attach($island, $islandContent)
+[IslandShape]::AttachGlow($glowWrap, $glow)
 function Set-IslandShape { [IslandShape]::Apply() }
 
 $island.Add_MouseEnter({
