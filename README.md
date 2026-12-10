@@ -44,6 +44,9 @@ and what's playing, instead of the toasts in the bottom-right corner.
 - **Screenshots & copies**: a screenshot you just took (Win+Shift+S, PrintScreen) shows in the island with
   a thumbnail and Open / Save buttons; copied text and files show for a moment. Password managers' copies
   are skipped, and text that looks like a password or token is never shown.
+- **Liquid glass theme** (gear > Island theme): the island becomes clear glass, showing what is behind it
+  blurred; the tint darkens by itself over bright backgrounds so text stays readable. Needs "Hide the
+  island in screenshots" on (the island reads the screen behind itself).
 - **Caps Lock** on/off pill, and click the orange **microphone dot** to mute or unmute your mic (it turns
   red while muted).
 - **Updates**: a new version shows up once as a pop-up, then stays in the notification list with a short

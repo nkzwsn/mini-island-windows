@@ -9,7 +9,7 @@ try { if ((Get-Item $logFile -ErrorAction Stop).Length -gt 512KB) { Remove-Item 
 function Log($msg) { try { Add-Content -Path $logFile -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $msg) } catch {} }
 
 # Versi ini dibandingkan dengan file VERSION di GitHub untuk cek update
-$APP_VERSION = '1.4.3'
+$APP_VERSION = '1.4.4'
 $REPO_URL = 'https://github.com/nkzwsn/mini-island-windows'
 
 # Pengaturan yang diingat antar-restart (diatur lewat menu klik kanan)
@@ -32,7 +32,7 @@ $script:settings = [PSCustomObject]@{
     AutoMonitor = 'off'
     # EqReact: ikon musik mengikuti irama lagu. ShowShots / ShowCopies: pil screenshot / teks & file yang disalin.
     # CapsLock: pil saat Caps Lock dinyalakan/dimatikan.
-    EqReact = $true; ShowShots = $true; ShowCopies = $true; CapsLock = $true
+    EqReact = $true; ShowShots = $true; ShowCopies = $true; CapsLock = $true; Theme = 'dark'
 }
 # Belum ada settings.json = pemasangan baru (tidak perlu catatan perubahan)
 $script:hadSettings = Test-Path $settingsFile
@@ -1408,7 +1408,24 @@ function Animate($el, $prop, $to, $ms, $delay = 0, $from = $null, $bouncy = $fal
 }
 
 # -Smooth: tanpa pantulan, lebih pelan (dipakai saat island menghilang supaya seirama dengan fade out)
+# Tema island: 'dark' (hitam seperti biasa) atau 'glass' (liquid glass, lihat IslandBackdrop). Kaca butuh island
+# dikecualikan dari tangkapan layar (kalau tidak, island memfoto dirinya sendiri) dan efek transparansi Windows.
+$script:glassOn = $false
+function Update-GlassTheme {
+    $want = $script:settings.Theme -eq 'glass' -and $script:settings.HideInCapture -and $script:hwnd -and [IslandGlass]::TransparencyOn()
+    $ms = if (Test-Eco) { 1000 } else { 250 }
+    if ($want) {
+        [IslandBackdrop]::Start($island, $script:hwnd, $ms)
+        $script:glassOn = $true
+        if ([IslandBackdrop]::HasImage) { $island.Background = [IslandBackdrop]::Brush }
+    } else {
+        if ($script:glassOn -or [IslandBackdrop]::Running) { [IslandBackdrop]::Stop() }
+        $script:glassOn = $false
+        if ($script:themeBrush) { $island.Background = $script:themeBrush }
+    }
+}
 function Resize-Island($w, $h, $radius, [switch]$Smooth, $Ms = 0) {
+    if ($script:glassOn) { [IslandBackdrop]::TargetW = [double]$w; [IslandBackdrop]::TargetH = [double]$h; [IslandBackdrop]::Kick() }
     # Radius sudut tidak langsung diganti: ikut berubah sedikit demi sedikit seiring ukuran island (lihat
     # SizeChanged), jadi tidak ada sudut yang meloncat di awal animasi
     $w0 = $island.ActualWidth; $h0 = $island.ActualHeight
@@ -1551,7 +1568,9 @@ function Set-Theme($c) {
         [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($ca, $ANIM_FPS)
         $script:themeBrush.GradientStops[0].BeginAnimation([System.Windows.Media.GradientStop]::ColorProperty, $ca)
     }
-    $island.Background = $script:themeBrush
+    $script:themeColor = $c
+    [IslandBackdrop]::Tint = Rgb ($c.R * 0.25 + 10) ($c.G * 0.25 + 10) ($c.B * 0.25 + 12)
+    $island.Background = $(if ($script:glassOn -and [IslandBackdrop]::HasImage) { [IslandBackdrop]::Brush } else { $script:themeBrush })
     $island.BorderBrush = $GLASS_BORDER
     # Cahaya warna album hanya selama lagu diputar dan island sedang menampilkan lagunya
     $on = $script:settings.Glow -and $script:media -and $script:media.Playing -and $c -eq $script:media.Accent
@@ -2045,6 +2064,7 @@ function Check-Eco {
     if ($script:glowBreathing) { $script:glowBreathing = $false; Set-GlowBreath $true }
     if ($script:mode -eq 'idle') { $script:miniKey = $null }
     Media-Changed $false
+    Update-GlassTheme
 }
 
 function Update-AnimFps {
@@ -2567,7 +2587,209 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using System.Windows.Media.Imaging;
 using System.Runtime.InteropServices;
+// Tema liquid glass untuk island: area layar tepat di belakang island difoto beberapa kali per detik (island
+// sendiri dikecualikan dari foto lewat WDA_EXCLUDEFROMCAPTURE), dikecilkan 4x, di-blur, diberi tint gelap yang
+// menyesuaikan terang latar (latar terang = tint lebih pekat, supaya teks putih tetap terbaca) dan kilau tipis di
+// atas, lalu dipakai sebagai latar island. Semua di C#, tanpa alokasi per foto (buffer dipakai ulang).
+public static class IslandBackdrop {
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr h, out uint a);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr d, int x, int y, int w, int h, IntPtr s, int sx, int sy, int rop);
+    [StructLayout(LayoutKind.Sequential)] struct BMIH { public int Size, Width, Height; public short Planes, Bits; public int Compression, SizeImage, XPel, YPel, ClrUsed, ClrImportant; }
+    [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc, ref BMIH bi, uint usage, out IntPtr bits, IntPtr sec, uint off);
+
+    const int F = 4;                 // faktor pengecilan
+    const double MARGIN = 24;        // DIP ekstra kiri/kanan/bawah, untuk island yang sedang membesar
+    const double TARGET_LUMA = 100;  // terang latar maksimum di bawah teks putih (0-255): kontras ~5:1
+    static FrameworkElement island;
+    static IntPtr hwnd;
+    static DispatcherTimer timer;
+    static ImageBrush brush;
+    static WriteableBitmap wb;
+    static IntPtr memDc, dib, bits; static int dibW, dibH;
+    static float[] r, g, b, tr, tg, tb; static byte[] outPx, raw;
+    static double alpha = 0.6, tintR = 14, tintG = 14, tintB = 18;
+    public static Color Tint = Color.FromRgb(14, 14, 18);
+    public static double TargetW, TargetH;
+    public static bool Running { get { return timer != null && timer.IsEnabled; } }
+    public static bool HasImage { get { return wb != null; } }
+    public static Brush Brush { get { return brush; } }
+    public static double LastMs;
+    public static int IntervalMs = 250;
+    public static event EventHandler FirstImage;
+
+    public static void Start(FrameworkElement el, IntPtr h, int intervalMs) {
+        island = el; hwnd = h; IntervalMs = intervalMs;
+        if (brush == null) {
+            brush = new ImageBrush();
+            brush.Stretch = Stretch.None; brush.AlignmentX = AlignmentX.Center; brush.AlignmentY = AlignmentY.Top;
+            RenderOptions.SetBitmapScalingMode(brush, BitmapScalingMode.Linear);
+        }
+        if (timer == null) {
+            timer = new DispatcherTimer(DispatcherPriority.Background);
+            timer.Tick += delegate { try { Refresh(); } catch { } };
+        }
+        timer.Interval = TimeSpan.FromMilliseconds(intervalMs);
+        if (!timer.IsEnabled) timer.Start();
+        Kick();
+    }
+    public static void Stop() {
+        if (timer != null) timer.Stop();
+        // Buffer GDI dilepas oleh thread kerja kalau ia sedang memakainya
+        lock (gate) { if (busy) freeAfter = true; else FreeDib(); }
+    }
+    // Foto baru secepatnya (mis. island akan berganti ukuran)
+    public static void Kick() {
+        if (!Running) return;
+        island.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate { try { Refresh(); } catch { } }));
+    }
+    static void FreeDib() {
+        if (dib != IntPtr.Zero) { DeleteObject(dib); dib = IntPtr.Zero; }
+        if (memDc != IntPtr.Zero) { DeleteDC(memDc); memDc = IntPtr.Zero; }
+        dibW = dibH = 0;
+    }
+    static readonly object gate = new object();
+    static bool busy, freeAfter;
+    // Thread UI hanya menghitung posisi dan memasang hasil; foto layar + blur berjalan di thread latar,
+    // jadi animasi island tidak pernah menunggu
+    public static bool Refresh() {
+        if (island == null || island.Opacity < 0.03 || !island.IsVisible) return false;
+        uint aff; if (!GetWindowDisplayAffinity(hwnd, out aff) || aff != 0x11) return false;
+        var src = PresentationSource.FromVisual(island);
+        if (src == null || src.CompositionTarget == null) return false;
+        double sc = src.CompositionTarget.TransformToDevice.M11;
+        double aw = island.ActualWidth, ah = island.ActualHeight;
+        if (aw < 4 || ah < 4) return false;
+        double w = Math.Max(aw, TargetW) + 2 * MARGIN, h = Math.Min(Math.Max(ah, TargetH) + MARGIN, 1400);
+        Point p = island.PointToScreen(new Point(aw / 2, 0));
+        int sw = Math.Max(1, (int)Math.Ceiling(w * sc / F)), sh = Math.Max(1, (int)Math.Ceiling(h * sc / F));
+        int cw = sw * F, ch = sh * F;
+        int x0 = (int)Math.Round(p.X - cw / 2.0), y0 = (int)Math.Round(p.Y);
+        Color tc = Tint;
+        lock (gate) { if (busy) return false; busy = true; freeAfter = false; }
+        var disp = island.Dispatcher;
+        System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+            bool ok = false; var t0 = DateTime.UtcNow;
+            try { ok = Work(sc, sw, sh, cw, ch, x0, y0, tc); } catch { ok = false; }
+            double ms = (DateTime.UtcNow - t0).TotalMilliseconds;
+            disp.BeginInvoke(DispatcherPriority.Background, new Action(delegate {
+                try { if (ok && Running) Publish(sc, sw, sh, cw, ch); LastMs = ms; }
+                catch { }
+                finally { lock (gate) { busy = false; if (freeAfter) { FreeDib(); freeAfter = false; } } }
+            }));
+        });
+        return true;
+    }
+    static void Publish(double sc, int sw, int sh, int cw, int ch) {
+        double dipW = cw / sc, dipH = ch / sc;
+        bool first = wb == null;
+        if (wb == null || wb.PixelWidth != sw || wb.PixelHeight != sh) {
+            wb = new WriteableBitmap(sw, sh, 96.0 * sw / dipW, 96.0 * sh / dipH, PixelFormats.Bgra32, null);
+            brush.ImageSource = wb;
+        }
+        wb.WritePixels(new Int32Rect(0, 0, sw, sh), outPx, sw * 4, 0);
+        if (first && FirstImage != null) FirstImage(null, EventArgs.Empty);
+    }
+    static bool Work(double sc, int sw, int sh, int cw, int ch, int x0, int y0, Color tc) {
+        if (cw != dibW || ch != dibH) {
+            FreeDib();
+            IntPtr sdc0 = GetDC(IntPtr.Zero);
+            memDc = CreateCompatibleDC(sdc0);
+            var bi = new BMIH { Size = 40, Width = cw, Height = -ch, Planes = 1, Bits = 32 };
+            dib = CreateDIBSection(sdc0, ref bi, 0, out bits, IntPtr.Zero, 0);
+            ReleaseDC(IntPtr.Zero, sdc0);
+            if (dib == IntPtr.Zero) { FreeDib(); return false; }
+            SelectObject(memDc, dib);
+            dibW = cw; dibH = ch;
+        }
+        IntPtr sdc = GetDC(IntPtr.Zero);
+        bool ok = BitBlt(memDc, 0, 0, cw, ch, sdc, x0, y0, 0x00CC0020);
+        ReleaseDC(IntPtr.Zero, sdc);
+        if (!ok) return false;
+        int n = sw * sh;
+        if (r == null || r.Length < n) { r = new float[n]; g = new float[n]; b = new float[n]; tr = new float[n]; tg = new float[n]; tb = new float[n]; }
+        int stride = cw * 4;
+        if (raw == null || raw.Length < stride * ch) raw = new byte[stride * ch];
+        Marshal.Copy(bits, raw, 0, stride * ch);
+        // Kecilkan: rata-rata blok FxF
+        for (int y = 0; y < sh; y++) {
+            for (int x = 0; x < sw; x++) {
+                int sb = 0, sg = 0, sr = 0;
+                for (int yy = 0; yy < F; yy++) {
+                    int o = (y * F + yy) * stride + x * F * 4;
+                    for (int xx = 0; xx < F; xx++) { sb += raw[o]; sg += raw[o + 1]; sr += raw[o + 2]; o += 4; }
+                }
+                int i = y * sw + x;
+                b[i] = sb / (float)(F * F); g[i] = sg / (float)(F * F); r[i] = sr / (float)(F * F);
+            }
+        }
+        // Blur: kotak 2x (mendekati gaussian), radius ~ 12 DIP
+        int rad = Math.Max(1, (int)Math.Round(12 * sc / F / 1.5));
+        for (int pass = 0; pass < 2; pass++) { BoxH(sw, sh, rad); BoxV(sw, sh, rad); }
+        // Tint menyesuaikan bagian paling terang: latar terang -> tint lebih pekat (teks putih tetap terbaca)
+        float maxL = 0;
+        for (int i = 0; i < n; i++) { float l = 0.2126f * r[i] + 0.7152f * g[i] + 0.0722f * b[i]; if (l > maxL) maxL = l; }
+        double tl = 0.2126 * tc.R + 0.7152 * tc.G + 0.0722 * tc.B;
+        double want = maxL > TARGET_LUMA ? (maxL - TARGET_LUMA) / Math.Max(1, maxL - tl) : 0;
+        want = Math.Max(0.32, Math.Min(0.9, want));
+        // Perubahan halus antar-foto (tidak berkedip saat berpindah jendela); latar jadi terang = cepat menggelap
+        alpha += (want - alpha) * (want > alpha ? 0.7 : 0.35);
+        tintR += (tc.R - tintR) * 0.5; tintG += (tc.G - tintG) * 0.5; tintB += (tc.B - tintB) * 0.5;
+        float a = (float)alpha, ia = 1 - a;
+        float kr = (float)(tintR * alpha), kg = (float)(tintG * alpha), kb = (float)(tintB * alpha);
+        if (outPx == null || outPx.Length < n * 4) outPx = new byte[n * 4];
+        // Kilau tipis dari atas (14 DIP pertama)
+        double shineRows = Math.Max(1, 14 * sc / F);
+        for (int y = 0; y < sh; y++) {
+            float sh2 = y < shineRows ? (float)(18 * (1 - y / shineRows)) : 0;
+            for (int x = 0; x < sw; x++) {
+                int i = y * sw + x, o = i * 4;
+                outPx[o] = Clamp(b[i] * ia + kb + sh2);
+                outPx[o + 1] = Clamp(g[i] * ia + kg + sh2);
+                outPx[o + 2] = Clamp(r[i] * ia + kr + sh2);
+                outPx[o + 3] = 255;
+            }
+        }
+        return true;
+    }
+    static byte Clamp(float v) { return v <= 0 ? (byte)0 : v >= 255 ? (byte)255 : (byte)(v + 0.5f); }
+    static void BoxH(int w, int h, int rad) {
+        float inv = 1f / (2 * rad + 1);
+        for (int y = 0; y < h; y++) {
+            int row = y * w;
+            float sr = 0, sg = 0, sb = 0;
+            for (int k = -rad; k <= rad; k++) { int i = row + Math.Min(w - 1, Math.Max(0, k)); sr += r[i]; sg += g[i]; sb += b[i]; }
+            for (int x = 0; x < w; x++) {
+                tr[row + x] = sr * inv; tg[row + x] = sg * inv; tb[row + x] = sb * inv;
+                int add = row + Math.Min(w - 1, x + rad + 1), sub = row + Math.Max(0, x - rad);
+                sr += r[add] - r[sub]; sg += g[add] - g[sub]; sb += b[add] - b[sub];
+            }
+        }
+        Swap();
+    }
+    static void BoxV(int w, int h, int rad) {
+        float inv = 1f / (2 * rad + 1);
+        for (int x = 0; x < w; x++) {
+            float sr = 0, sg = 0, sb = 0;
+            for (int k = -rad; k <= rad; k++) { int i = Math.Min(h - 1, Math.Max(0, k)) * w + x; sr += r[i]; sg += g[i]; sb += b[i]; }
+            for (int y = 0; y < h; y++) {
+                int o = y * w + x;
+                tr[o] = sr * inv; tg[o] = sg * inv; tb[o] = sb * inv;
+                int add = Math.Min(h - 1, y + rad + 1) * w + x, sub = Math.Max(0, y - rad) * w + x;
+                sr += r[add] - r[sub]; sg += g[add] - g[sub]; sb += b[add] - b[sub];
+            }
+        }
+        Swap();
+    }
+    static void Swap() { var t = r; r = tr; tr = t; t = g; g = tg; tg = t; t = b; b = tb; tb = t; }
+}
 public static class AnimBook {
     class Entry { public DependencyObject Owner; public IAnimatable Target; public DependencyProperty Prop; public AnimationTimeline Anim; }
     static readonly List<Entry> live = new List<Entry>();
@@ -6540,6 +6762,9 @@ function Remove-IslandItem($id) {
 # Tampil sekali setelah island diperbarui (pop-up, lalu tetap di daftar notifikasi sampai dihapus), dan lewat
 # menu "Yang baru di versi ini". Terbaru dulu; tiap versi berisi poin singkat dalam dua bahasa.
 $CHANGELOG = @(
+    @{ V = '1.4.4'
+        Id = @('Tema island baru: Liquid glass (roda gigi > Tema island). Latar di belakang island tembus ter-blur, dan tint-nya otomatis menggelap di atas latar terang supaya teks tetap terbaca')
+        En = @('New island theme: Liquid glass (gear > Island theme). What is behind the island shows through blurred, and the tint darkens by itself over bright backgrounds so text stays readable') }
     @{ V = '1.4.3'
         Id = @('Menu pengaturan bergaya liquid glass: bening, latar di belakangnya ter-blur tipis, tepinya berkilau')
         En = @('Liquid-glass settings menu: clear, with a light blur of what is behind it and a shiny edge') }
@@ -6884,7 +7109,7 @@ $onToggle = {
         'Furigana' { $script:lyricIdx = -2; if ($script:mode -eq 'list') { Show-List -Refresh } }
         'MicCam' { Check-Sensors }
         'AppVolume' { Update-VolumeUI }
-        'HideInCapture' { Set-CaptureHidden }
+        'HideInCapture' { Set-CaptureHidden; Update-GlassTheme }
         'EqReact' { Rebuild-Eq }
         'Glow' {
             $showing = $script:mode -eq 'media' -or ($script:mode -eq 'idle' -and $script:miniOn -and $script:miniKey -ne 'clock') -or ($script:mode -eq 'list' -and $script:listPage -ne 'notif')
@@ -6956,6 +7181,17 @@ function Build-Menu {
     [void](Add-MI $em (New-MI (T 'Acak tiap lagu' 'Shuffle per song') 'random' $pickEq -Check -Checked ($script:settings.EqStyle -eq 'random') -Stay))
     Add-Sep $em
     [void](Add-MI $em (New-MI (T 'Mengikuti irama lagu' 'Moves with the music') 'EqReact' $onToggle -Check -Checked $script:settings.EqReact))
+    $tm = Add-MI $menu (New-MI (T 'Tema island' 'Island theme'))
+    $pickTheme = {
+        param($s, $e)
+        $script:settings.Theme = $s.Tag
+        Save-Settings
+        foreach ($it in $s.Parent.Items) { if ($it -is [System.Windows.Controls.MenuItem]) { $it.IsChecked = $it.Tag -eq $s.Tag } }
+        Update-GlassTheme
+    }
+    [void](Add-MI $tm (New-MI (T 'Hitam' 'Black') 'dark' $pickTheme -Check -Checked ($script:settings.Theme -ne 'glass') -Stay))
+    $glassName = if ($script:settings.HideInCapture) { 'Liquid glass' } else { T 'Liquid glass (perlu: Tampilkan > Sembunyikan island di screenshot)' 'Liquid glass (needs: Show > Hide the island in screenshots)' }
+    [void](Add-MI $tm (New-MI $glassName 'glass' $pickTheme -Check -Checked ($script:settings.Theme -eq 'glass') -Stay))
     $xm = Add-MI $menu (New-MI (T 'Mode hemat daya' 'Power saving mode'))
     $pickEco = {
         param($s, $e)
@@ -7790,6 +8026,10 @@ $window.Add_Loaded({
         $script:clipWatcher.add_Changed({ try { On-ClipboardChange } catch { Log "clipboard: $_" } })
     } catch { Log "clip watcher: $_" }
     try {
+        [IslandBackdrop]::add_FirstImage({ if ($script:glassOn) { $island.Background = [IslandBackdrop]::Brush } })
+        Update-GlassTheme
+    } catch { Log "glass theme: $_" }
+    try {
         [KeyLocks]::add_CapsChanged({ try { Show-CapsPill ([KeyLocks]::Caps) } catch { Log "caps: $_" } })
         [KeyLocks]::Start()
     } catch { Log "caps lock: $_" }
@@ -7827,6 +8067,7 @@ $window.Add_Closed({
     if ($script:flashWatcher) { $script:flashWatcher.Stop() }
     if ($script:clipWatcher) { $script:clipWatcher.Stop() }
     try { [KeyLocks]::Stop() } catch {}
+    try { [IslandBackdrop]::Stop() } catch {}
     if ($script:volWatcher) { $script:volWatcher.Stop() }
     if ($script:brightWatcher) { $script:brightWatcher.Stop() }
 })
