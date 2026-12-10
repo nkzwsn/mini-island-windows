@@ -9,7 +9,7 @@ try { if ((Get-Item $logFile -ErrorAction Stop).Length -gt 512KB) { Remove-Item 
 function Log($msg) { try { Add-Content -Path $logFile -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $msg) } catch {} }
 
 # Versi ini dibandingkan dengan file VERSION di GitHub untuk cek update
-$APP_VERSION = '1.4.2'
+$APP_VERSION = '1.4.3'
 $REPO_URL = 'https://github.com/nkzwsn/mini-island-windows'
 
 # Pengaturan yang diingat antar-restart (diatur lewat menu klik kanan)
@@ -6540,6 +6540,9 @@ function Remove-IslandItem($id) {
 # Tampil sekali setelah island diperbarui (pop-up, lalu tetap di daftar notifikasi sampai dihapus), dan lewat
 # menu "Yang baru di versi ini". Terbaru dulu; tiap versi berisi poin singkat dalam dua bahasa.
 $CHANGELOG = @(
+    @{ V = '1.4.3'
+        Id = @('Menu pengaturan bergaya liquid glass: bening, latar di belakangnya ter-blur tipis, tepinya berkilau')
+        En = @('Liquid-glass settings menu: clear, with a light blur of what is behind it and a shiny edge') }
     @{ V = '1.4.2'
         Id = @('Menu kaca dibuat lebih bening')
         En = @('The glass menu is clearer') }
@@ -6770,10 +6773,11 @@ $MENU_XAML = @'
     <GradientStop Color="#F4222226" Offset="0"/>
     <GradientStop Color="#F4141416" Offset="1"/>
   </LinearGradientBrush>
-  <LinearGradientBrush x:Key="MenuEdge" StartPoint="0,0" EndPoint="0,1">
-    <GradientStop Color="#6EFFFFFF" Offset="0"/>
-    <GradientStop Color="#18FFFFFF" Offset="0.5"/>
-    <GradientStop Color="#2EFFFFFF" Offset="1"/>
+  <LinearGradientBrush x:Key="MenuEdge" StartPoint="0,0" EndPoint="1,1">
+    <GradientStop Color="#A8FFFFFF" Offset="0"/>
+    <GradientStop Color="#26FFFFFF" Offset="0.35"/>
+    <GradientStop Color="#12FFFFFF" Offset="0.65"/>
+    <GradientStop Color="#5CFFFFFF" Offset="1"/>
   </LinearGradientBrush>
   <Style TargetType="ContextMenu">
     <Setter Property="OverridesDefaultStyle" Value="True"/>
@@ -7291,12 +7295,16 @@ $island.Add_MouseLeftButtonUp({
 # Menu pengaturan: dibuka dari tombol roda gigi di kanan bawah daftar (lihat Open-SettingsMenu)
 $menu = New-Object System.Windows.Controls.ContextMenu
 try { $menu.Resources = [Windows.Markup.XamlReader]::Parse($MENU_XAML) } catch { Log "menu style: $_" }
-# Menu kaca (acrylic): latar di belakang menu di-blur Windows dengan tint gelap tipis ~15% (bening; teks putih tetap terbaca di
-# atas halaman terang), ditambah kilau tipis dari atas. Kalau efek transparansi Windows dimatikan atau tidak
-# didukung, latarnya pekat seperti dulu.
+# Menu kaca bening (gaya liquid glass): saat menu/submenu terbuka, area layar tepat di belakangnya difoto
+# (jendela menu dikecualikan dari foto itu), di-blur ringan, diberi tint gelap tipis + kilau dari atas, lalu
+# dipakai sebagai latar menu. Sekali per buka, ukuran sebesar menu saja. Kalau gagal: acrylic Windows; kalau
+# efek transparansi Windows dimatikan: latar pekat seperti dulu.
 $MENU_TINT = [uint32]0x01141414
 $MENU_ACCENT = 4
 $MENU_GLASS = @((Rgb 255 255 255 26), (Rgb 255 255 255 6))
+$GLASS_BLUR = 14.0
+$GLASS_TINT = @((Rgb 14 14 18 92), (Rgb 14 14 18 128))
+$GLASS_SHINE = (Rgb 255 255 255 40)
 $script:menuOpaque = $null
 $script:menuGlassBg = $null
 function Set-MenuGlass($on) {
@@ -7312,8 +7320,76 @@ function Set-MenuGlass($on) {
     # Disimpan tanpa pembungkus PowerShell (DynamicResource harus mendapat Brush asli)
     $menu.Resources['MenuBg'] = $(if ($on) { $script:menuGlassBg } else { $script:menuOpaque })
 }
-function Apply-MenuGlass($visual) {
-    if (-not [IslandGlass]::TransparencyOn()) { Set-MenuGlass $false; return }
+function New-GradBrush($c0, $c1, $o1 = 1.0) {
+    $b = New-Object System.Windows.Media.LinearGradientBrush
+    $b.StartPoint = '0,0'; $b.EndPoint = '0,1'
+    $b.GradientStops.Add((New-Object System.Windows.Media.GradientStop($c0, 0)))
+    $b.GradientStops.Add((New-Object System.Windows.Media.GradientStop($c1, $o1)))
+    $b.Freeze(); $b
+}
+# Foto latar di belakang $visual (dalam piksel layar) -> ImageBrush kaca siap pakai, atau $null kalau gagal
+function New-GlassBackdrop($visual) {
+    $src = [System.Windows.PresentationSource]::FromVisual($visual)
+    if (-not $src -or $src.Handle -eq [IntPtr]::Zero) { return $null }
+    $w = $visual.ActualWidth; $h = $visual.ActualHeight
+    if ($w -lt 8 -or $h -lt 8) { return $null }
+    $sc = $src.CompositionTarget.TransformToDevice.M11
+    $p = $visual.PointToScreen((New-Object System.Windows.Point(0, 0)))
+    $pw = [int][Math]::Ceiling($w * $sc); $ph = [int][Math]::Ceiling($h * $sc)
+    Add-Type -AssemblyName System.Drawing
+    $prev = [uint32]0
+    [void][IslandNative]::GetWindowDisplayAffinity($src.Handle, [ref]$prev)
+    $shot = $null
+    try {
+        # Menu sendiri tidak ikut terfoto: yang terambil adalah isi layar di belakangnya
+        if (-not [IslandNative]::SetWindowDisplayAffinity($src.Handle, 0x11)) { return $null }
+        $bmp = New-Object System.Drawing.Bitmap $pw, $ph
+        try {
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            try { $g.CopyFromScreen([int]$p.X, [int]$p.Y, 0, 0, $bmp.Size) } finally { $g.Dispose() }
+            $ms = New-Object System.IO.MemoryStream
+            $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
+        } finally { $bmp.Dispose() }
+        $ms.Position = 0
+        # Separuh resolusi cukup: toh akan di-blur, dan blur-nya jadi 4x lebih ringan
+        $shot = New-Object System.Windows.Media.Imaging.BitmapImage
+        $shot.BeginInit(); $shot.CacheOption = 'OnLoad'; $shot.StreamSource = $ms
+        $shot.DecodePixelWidth = [Math]::Max(8, [int]($pw / 2)); $shot.EndInit(); $shot.Freeze(); $ms.Dispose()
+    } finally { [void][IslandNative]::SetWindowDisplayAffinity($src.Handle, $prev) }
+    # Susun: foto ter-blur (sedikit dilebarkan supaya tepinya tidak memudar) + tint tipis + kilau atas
+    $m = 18.0
+    $cv = New-Object System.Windows.Controls.Canvas
+    $cv.Width = $w; $cv.Height = $h; $cv.ClipToBounds = $true
+    $img = New-Object System.Windows.Controls.Image
+    $img.Source = $shot; $img.Stretch = 'Fill'; $img.Width = $w + 2 * $m; $img.Height = $h + 2 * $m
+    [System.Windows.Controls.Canvas]::SetLeft($img, -$m); [System.Windows.Controls.Canvas]::SetTop($img, -$m)
+    $fx = New-Object System.Windows.Media.Effects.BlurEffect
+    $fx.Radius = $GLASS_BLUR; $fx.RenderingBias = 'Performance'; $fx.KernelType = 'Gaussian'
+    $img.Effect = $fx
+    [void]$cv.Children.Add($img)
+    foreach ($fill in @((New-GradBrush $GLASS_TINT[0] $GLASS_TINT[1]), (New-GradBrush $GLASS_SHINE (Rgb 255 255 255 0) 0.5))) {
+        $r = New-Object System.Windows.Shapes.Rectangle
+        $r.Width = $w; $r.Height = $h; $r.Fill = $fill
+        [void]$cv.Children.Add($r)
+    }
+    $cv.Measure((New-Object System.Windows.Size($w, $h)))
+    $cv.Arrange((New-Object System.Windows.Rect(0, 0, $w, $h)))
+    $rtb = New-Object System.Windows.Media.Imaging.RenderTargetBitmap($pw, $ph, (96.0 * $sc), (96.0 * $sc), [System.Windows.Media.PixelFormats]::Pbgra32)
+    $rtb.Render($cv); $rtb.Freeze()
+    $ib = New-Object System.Windows.Media.ImageBrush($rtb)
+    $ib.Stretch = 'Fill'; $ib.Freeze()
+    $ib.psobject.BaseObject
+}
+# $visual: jendela menu/submenu; $border: border latar menu itu
+function Apply-MenuGlass($visual, $border) {
+    if (-not [IslandGlass]::TransparencyOn()) {
+        if ($border) { $border.ClearValue([System.Windows.Controls.Border]::BackgroundProperty) }
+        Set-MenuGlass $false; return
+    }
+    $bg = $null
+    if ($border) { try { $bg = New-GlassBackdrop $visual } catch { Log "menu glass shot: $_" } }
+    if ($bg) { $border.Background = $bg; return }
+    if ($border) { $border.ClearValue([System.Windows.Controls.Border]::BackgroundProperty) }
     $src = [System.Windows.PresentationSource]::FromVisual($visual)
     if ($src -and [IslandGlass]::Apply($src.Handle, $MENU_TINT, $MENU_ACCENT)) { Set-MenuGlass $true } else { Set-MenuGlass $false }
 }
@@ -7323,7 +7399,7 @@ $menu.AddHandler([System.Windows.Controls.MenuItem]::SubmenuOpenedEvent, [System
     $mi = $e.OriginalSource
     if ($mi -isnot [System.Windows.Controls.MenuItem]) { return }
     [void]$window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Loaded, [Action]{
-        try { $pp = $mi.Template.FindName('PART_Popup', $mi); if ($pp -and $pp.Child) { Apply-MenuGlass $pp.Child } } catch { Log "menu glass: $_" }
+        try { $pp = $mi.Template.FindName('PART_Popup', $mi); if ($pp -and $pp.Child) { Apply-MenuGlass $pp.Child $pp.Child } } catch { Log "menu glass: $_" }
     }.GetNewClosure())
 })
 # Island tidak pernah jadi jendela aktif (supaya tidak mencuri fokus), sehingga WPF tidak tahu saat
@@ -7387,7 +7463,7 @@ function Close-Menu {
     $menuCloseTimer.Start()
 }
 $menu.Add_Opened({
-    try { Apply-MenuGlass $menu } catch { Log "menu glass: $_" }
+    try { $mb = $null; if ([System.Windows.Media.VisualTreeHelper]::GetChildrenCount($menu) -gt 0) { $mb = [System.Windows.Media.VisualTreeHelper]::GetChild($menu, 0) }; if ($mb -isnot [System.Windows.Controls.Border]) { $mb = $null }; Apply-MenuGlass $menu $mb } catch { Log "menu glass: $_" }
     # Muncul halus: memudar masuk sambil turun sedikit (kebalikan dari saat ditutup)
     $tt = New-Object System.Windows.Media.TranslateTransform(0, -6)
     $menu.RenderTransform = $tt
