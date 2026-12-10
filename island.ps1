@@ -9,7 +9,7 @@ try { if ((Get-Item $logFile -ErrorAction Stop).Length -gt 512KB) { Remove-Item 
 function Log($msg) { try { Add-Content -Path $logFile -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $msg) } catch {} }
 
 # Versi ini dibandingkan dengan file VERSION di GitHub untuk cek update
-$APP_VERSION = '1.4.0'
+$APP_VERSION = '1.4.1'
 $REPO_URL = 'https://github.com/nkzwsn/mini-island-windows'
 
 # Pengaturan yang diingat antar-restart (diatur lewat menu klik kanan)
@@ -106,6 +106,38 @@ $WPF_REFS = @(([System.Windows.Media.PointCollection].Assembly.Location), ([Syst
 Add-IslandType @'
 using System;
 using System.Runtime.InteropServices;
+// Menu kaca: latar di belakang jendela popup di-blur Windows (acrylic) dengan tint gelap, sudut dibulatkan Windows 11
+public static class IslandGlass {
+    [StructLayout(LayoutKind.Sequential)] struct AccentPolicy { public int State, Flags; public uint Gradient; public int Anim; }
+    [StructLayout(LayoutKind.Sequential)] struct WcaData { public int Attr; public IntPtr Data; public int Size; }
+    [DllImport("user32.dll")] static extern int SetWindowCompositionAttribute(IntPtr h, ref WcaData d);
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
+    // abgr: warna tint (alpha, biru, hijau, merah). false kalau Windows menolak (efek tidak didukung).
+    public static bool Apply(IntPtr h, uint abgr) {
+        if (h == IntPtr.Zero) return false;
+        var ap = new AccentPolicy { State = 4, Flags = 2, Gradient = abgr };
+        int size = Marshal.SizeOf(typeof(AccentPolicy));
+        IntPtr p = Marshal.AllocHGlobal(size);
+        try {
+            Marshal.StructureToPtr(ap, p, false);
+            var d = new WcaData { Attr = 19, Data = p, Size = size };
+            bool ok = SetWindowCompositionAttribute(h, ref d) != 0;
+            int round = 2;
+            try { DwmSetWindowAttribute(h, 33, ref round, 4); } catch { }
+            return ok;
+        } catch { return false; }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+    // Efek transparansi Windows (Settings > Personalization > Colors) menyala?
+    public static bool TransparencyOn() {
+        try {
+            using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")) {
+                object v = k == null ? null : k.GetValue("EnableTransparency");
+                return v == null || Convert.ToInt32(v) != 0;
+            }
+        } catch { return true; }
+    }
+}
 public static class IslandNative {
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
@@ -6508,6 +6540,9 @@ function Remove-IslandItem($id) {
 # Tampil sekali setelah island diperbarui (pop-up, lalu tetap di daftar notifikasi sampai dihapus), dan lewat
 # menu "Yang baru di versi ini". Terbaru dulu; tiap versi berisi poin singkat dalam dua bahasa.
 $CHANGELOG = @(
+    @{ V = '1.4.1'
+        Id = @('Menu pengaturan sekarang seperti kaca: latar di belakangnya buram, sudutnya membulat (juga submenu)')
+        En = @('The settings menu now looks like glass: what is behind it is blurred, with rounded corners (submenus too)') }
     @{ V = '1.4.0'
         Id = @('Ikon musik sekarang bergerak mengikuti irama lagu (bisa dimatikan: roda gigi > Ikon musik)',
             'Screenshot yang baru diambil muncul di island dengan tombol Buka & Simpan; teks dan file yang disalin juga muncul sebentar',
@@ -6746,8 +6781,8 @@ $MENU_XAML = @'
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="ContextMenu">
-          <Border CornerRadius="12" Padding="0,5" BorderThickness="1" MinWidth="210"
-                  Background="{StaticResource MenuBg}" BorderBrush="{StaticResource MenuEdge}">
+          <Border CornerRadius="8" Padding="0,5" BorderThickness="1" MinWidth="210"
+                  Background="{DynamicResource MenuBg}" BorderBrush="{StaticResource MenuEdge}">
             <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
           </Border>
         </ControlTemplate>
@@ -6776,8 +6811,8 @@ $MENU_XAML = @'
               <Popup x:Name="PART_Popup" Placement="Right" HorizontalOffset="6" VerticalOffset="-6" AllowsTransparency="True"
                      Focusable="False" PopupAnimation="Fade"
                      IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}">
-                <Border CornerRadius="12" Padding="0,5" BorderThickness="1" MinWidth="170"
-                        Background="{StaticResource MenuBg}" BorderBrush="{StaticResource MenuEdge}">
+                <Border CornerRadius="8" Padding="0,5" BorderThickness="1" MinWidth="170"
+                        Background="{DynamicResource MenuBg}" BorderBrush="{StaticResource MenuEdge}">
                   <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
                 </Border>
               </Popup>
@@ -7253,6 +7288,39 @@ $island.Add_MouseLeftButtonUp({
 # Menu pengaturan: dibuka dari tombol roda gigi di kanan bawah daftar (lihat Open-SettingsMenu)
 $menu = New-Object System.Windows.Controls.ContextMenu
 try { $menu.Resources = [Windows.Markup.XamlReader]::Parse($MENU_XAML) } catch { Log "menu style: $_" }
+# Menu kaca (acrylic): latar di belakang menu di-blur Windows dengan tint gelap ~60% (teks putih tetap terbaca di
+# atas halaman terang), ditambah kilau tipis dari atas. Kalau efek transparansi Windows dimatikan atau tidak
+# didukung, latarnya pekat seperti dulu.
+$MENU_TINT = [uint32]0x99161414
+$script:menuOpaque = $null
+$script:menuGlassBg = $null
+function Set-MenuGlass($on) {
+    if (-not $script:menuOpaque) { $script:menuOpaque = $menu.Resources['MenuBg'] }
+    if (-not $script:menuGlassBg) {
+        $gb = New-Object System.Windows.Media.LinearGradientBrush
+        $gb.StartPoint = '0,0'; $gb.EndPoint = '0,1'
+        $gb.GradientStops.Add((New-Object System.Windows.Media.GradientStop((Rgb 255 255 255 34), 0)))
+        $gb.GradientStops.Add((New-Object System.Windows.Media.GradientStop((Rgb 255 255 255 8), 1)))
+        $gb.Freeze()
+        $script:menuGlassBg = $gb.psobject.BaseObject
+    }
+    # Disimpan tanpa pembungkus PowerShell (DynamicResource harus mendapat Brush asli)
+    $menu.Resources['MenuBg'] = $(if ($on) { $script:menuGlassBg } else { $script:menuOpaque })
+}
+function Apply-MenuGlass($visual) {
+    if (-not [IslandGlass]::TransparencyOn()) { Set-MenuGlass $false; return }
+    $src = [System.Windows.PresentationSource]::FromVisual($visual)
+    if ($src -and [IslandGlass]::Apply($src.Handle, $MENU_TINT)) { Set-MenuGlass $true } else { Set-MenuGlass $false }
+}
+# Submenu = jendela popup sendiri: kacanya dipasang setelah jendelanya dibuat
+$menu.AddHandler([System.Windows.Controls.MenuItem]::SubmenuOpenedEvent, [System.Windows.RoutedEventHandler]{
+    param($s, $e)
+    $mi = $e.OriginalSource
+    if ($mi -isnot [System.Windows.Controls.MenuItem]) { return }
+    [void]$window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Loaded, [Action]{
+        try { $pp = $mi.Template.FindName('PART_Popup', $mi); if ($pp -and $pp.Child) { Apply-MenuGlass $pp.Child } } catch { Log "menu glass: $_" }
+    }.GetNewClosure())
+})
 # Island tidak pernah jadi jendela aktif (supaya tidak mencuri fokus), sehingga WPF tidak tahu saat
 # pengguna mengklik di luar menu. Selama menu terbuka, klik di luar menu (dan submenunya) dipantau
 # sendiri; menu juga ditutup kalau pengguna pindah ke aplikasi lain.
@@ -7314,6 +7382,7 @@ function Close-Menu {
     $menuCloseTimer.Start()
 }
 $menu.Add_Opened({
+    try { Apply-MenuGlass $menu } catch { Log "menu glass: $_" }
     # Muncul halus: memudar masuk sambil turun sedikit (kebalikan dari saat ditutup)
     $tt = New-Object System.Windows.Media.TranslateTransform(0, -6)
     $menu.RenderTransform = $tt
